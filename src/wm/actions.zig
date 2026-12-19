@@ -9,6 +9,7 @@ const monitor_mod = @import("../monitor.zig");
 const bar_mod = @import("../bar/bar.zig");
 const wm_mod = @import("wm.zig");
 const xlib = @import("../x11/xlib.zig");
+const log = @import("../log.zig");
 
 const Client = client_mod.Client;
 const Monitor = monitor_mod.Monitor;
@@ -22,6 +23,9 @@ extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_
 pub fn spawnChildSetup(wm: *WindowManager) void {
     _ = std.c.setsid();
     if (wm.x11_fd >= 0) _ = std.c.close(@intCast(wm.x11_fd));
+    if (wm.gestures) |g| {
+        if (g.fd >= 0) _ = std.c.close(@intCast(g.fd));
+    }
     const sigchld_handler = std.posix.Sigaction{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.mem.zeroes(std.posix.sigset_t),
@@ -31,7 +35,7 @@ pub fn spawnChildSetup(wm: *WindowManager) void {
 }
 
 pub fn spawnCommand(wm: *WindowManager, cmd: []const u8) void {
-    std.debug.print("running cmd: {s}\n", .{cmd});
+    log.debug("running cmd: {s}\n", .{cmd});
     const pid = std.c.fork();
     if (pid < 0) return;
     if (pid == 0) {
@@ -167,7 +171,7 @@ pub fn toggleView(tag_mask: u32, wm: *WindowManager) void {
 
         core.focusTopClient(monitor, wm);
         core.arrange(monitor, wm);
-        wm.invalidateBars();
+        wm.invalidateBarForMonitor(monitor);
     }
 }
 
@@ -179,7 +183,7 @@ pub fn toggleClientTag(tag_mask: u32, wm: *WindowManager) void {
         client.tags = new_tags;
         core.focusTopClient(monitor, wm);
         core.arrange(monitor, wm);
-        wm.invalidateBars();
+        wm.invalidateBarForMonitor(monitor);
     }
 }
 
@@ -208,6 +212,8 @@ pub fn updateBarVisibility(monitor: *Monitor, wm: *WindowManager) void {
         if (std.mem.eql(u8, wm.config.bar_position, "top")) {
             monitor.win_y += bar.height;
         }
+        wm.invalidateBarForMonitor(monitor);
+        wm.next_block_update_ms = 0;
     } else {
         _ = xlib.XUnmapWindow(wm.display.handle, bar.window);
         monitor.win_h += bar.height;
@@ -225,13 +231,13 @@ pub fn toggleBar(wm: *WindowManager) void {
     updateBarVisibility(monitor, wm);
 
     core.arrange(monitor, wm);
-    wm.invalidateBars();
+    wm.invalidateBarForMonitor(monitor);
 }
 
 pub fn killFocused(wm: *WindowManager) void {
     const selected = wm.selected_monitor orelse return;
     const client = selected.sel orelse return;
-    std.debug.print("killing window: 0x{x}\n", .{client.window});
+    log.debug("killing window: 0x{x}\n", .{client.window});
 
     if (!core.sendEvent(client, wm.atoms.wm_delete, wm)) {
         _ = xlib.XGrabServer(wm.display.handle);
@@ -290,8 +296,8 @@ pub fn tagClient(tag_mask: u32, wm: *WindowManager) void {
     client.tags = tag_mask;
     core.focusTopClient(monitor, wm);
     core.arrange(monitor, wm);
-    wm.invalidateBars();
-    std.debug.print("tag_client: window=0x{x} tag_mask={d}\n", .{ client.window, tag_mask });
+    wm.invalidateBarForMonitor(monitor);
+    log.debug("tag_client: window=0x{x} tag_mask={d}\n", .{ client.window, tag_mask });
 }
 
 pub fn focusstack(direction: i32, wm: *WindowManager) void {
@@ -365,7 +371,7 @@ pub fn toggleFloating(wm: *WindowManager) void {
     }
 
     core.arrange(monitor, wm);
-    std.debug.print("toggle_floating: window=0x{x} floating={}\n", .{ client.window, client.is_floating });
+    log.debug("toggle_floating: window=0x{x} floating={}\n", .{ client.window, client.is_floating });
 }
 
 pub fn incnmaster(delta: i32, wm: *WindowManager) void {
@@ -374,7 +380,7 @@ pub fn incnmaster(delta: i32, wm: *WindowManager) void {
     monitor.nmaster = new_val;
     monitor.pertag.nmasters[monitor.pertag.curtag] = new_val;
     core.arrange(monitor, wm);
-    std.debug.print("incnmaster: nmaster={d}\n", .{monitor.nmaster});
+    log.debug("incnmaster: nmaster={d}\n", .{monitor.nmaster});
 }
 
 fn focusedScrollClient(wm: *WindowManager) ?*Client {
@@ -430,7 +436,7 @@ pub fn cycleWidth(direction: i32, wm: *WindowManager) void {
 
     client.scroll_width = presets[next];
     core.arrange(monitor, wm);
-    std.debug.print("cycle_width: width={d:.3}\n", .{client.scroll_width});
+    log.debug("cycle_width: width={d:.3}\n", .{client.scroll_width});
 }
 
 pub fn setWidth(permille: i32, wm: *WindowManager) void {
@@ -439,7 +445,7 @@ pub fn setWidth(permille: i32, wm: *WindowManager) void {
     const monitor = client.monitor orelse return;
     client.scroll_width = @as(f32, @floatFromInt(permille)) / 1000.0;
     core.arrange(monitor, wm);
-    std.debug.print("set_width: width={d:.3}\n", .{client.scroll_width});
+    log.debug("set_width: width={d:.3}\n", .{client.scroll_width});
 }
 
 fn adjustScrollWidth(delta: f32, wm: *WindowManager) void {
@@ -453,7 +459,7 @@ fn adjustScrollWidth(delta: f32, wm: *WindowManager) void {
         client.scroll_width = @max(0.1, @min(current + delta, 1.0));
     }
     core.arrange(monitor, wm);
-    std.debug.print("adjust_width: width={d:.3}\n", .{client.scroll_width});
+    log.debug("adjust_width: width={d:.3}\n", .{client.scroll_width});
 }
 
 pub fn setmfact(delta: f32, wm: *WindowManager) void {
@@ -469,7 +475,7 @@ pub fn setmfact(delta: f32, wm: *WindowManager) void {
     monitor.mfact = new_mfact;
     monitor.pertag.mfacts[monitor.pertag.curtag] = new_mfact;
     core.arrange(monitor, wm);
-    std.debug.print("setmfact: mfact={d:.2}\n", .{monitor.mfact});
+    log.debug("setmfact: mfact={d:.2}\n", .{monitor.mfact});
 }
 
 pub fn cycleLayout(wm: *WindowManager) void {
@@ -481,9 +487,9 @@ pub fn cycleLayout(wm: *WindowManager) void {
         monitor.scroll_offset = 0;
     }
     core.arrange(monitor, wm);
-    wm.invalidateBars();
+    wm.invalidateBarForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
-        std.debug.print("cycle_layout: {s}\n", .{layout.symbol});
+        log.debug("cycle_layout: {s}\n", .{layout.symbol});
     }
 }
 
@@ -502,9 +508,9 @@ pub fn setLayout(layout_name: ?[]const u8, wm: *WindowManager) void {
         monitor.scroll_offset = 0;
     }
     core.arrange(monitor, wm);
-    wm.invalidateBars();
+    wm.invalidateBarForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
-        std.debug.print("set_layout: {s}\n", .{layout.symbol});
+        log.debug("set_layout: {s}\n", .{layout.symbol});
     }
 }
 
@@ -517,9 +523,9 @@ pub fn setLayoutIndex(index: u32, wm: *WindowManager) void {
         monitor.scroll_offset = 0;
     }
     core.arrange(monitor, wm);
-    wm.invalidateBars();
+    wm.invalidateBarForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
-        std.debug.print("set_layout_index: {s}\n", .{layout.symbol});
+        log.debug("set_layout_index: {s}\n", .{layout.symbol});
     }
 }
 
@@ -541,7 +547,7 @@ pub fn focusmon(direction: i32, wm: *WindowManager) void {
     if (wm.config.warp_cursor_to_monitor) {
         warpCursorToMonitor(target, wm);
     }
-    std.debug.print("focusmon: monitor {d}\n", .{target.num});
+    log.debug("focusmon: monitor {d}\n", .{target.num});
 }
 
 pub fn sendmon(direction: i32, wm: *WindowManager) void {
@@ -563,12 +569,14 @@ pub fn sendmon(direction: i32, wm: *WindowManager) void {
     core.focusTopClient(source_monitor, wm);
     core.arrange(source_monitor, wm);
     core.arrange(target, wm);
+    wm.invalidateBarForMonitor(source_monitor);
+    wm.invalidateBarForMonitor(target);
 
     if (wm.config.warp_cursor_on_send) {
         warpCursorToMonitor(target, wm);
     }
 
-    std.debug.print("sendmon: window=0x{x} to monitor {d}\n", .{ client.window, target.num });
+    log.debug("sendmon: window=0x{x} to monitor {d}\n", .{ client.window, target.num });
 }
 
 pub fn snapX(client: *Client, new_x: i32, monitor: *Monitor) i32 {
@@ -644,8 +652,9 @@ pub fn movemouse(wm: *WindowManager) void {
 
         switch (event.type) {
             xlib.MotionNotify => {
+                while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if ((motion.time - last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
                     continue;
                 }
                 last_time = motion.time;
@@ -658,6 +667,15 @@ pub fn movemouse(wm: *WindowManager) void {
                     new_y = snapY(client, new_y, client_monitor);
                 }
                 tiling.resize(client, new_x, new_y, client.width, client.height, true);
+            },
+            xlib.Expose => {
+                if (event.xexpose.count == 0) {
+                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                        bar.invalidate();
+                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
+                        _ = xlib.XFlush(wm.display.handle);
+                    }
+                }
             },
             xlib.ButtonRelease => {
                 done = true;
@@ -680,6 +698,8 @@ pub fn movemouse(wm: *WindowManager) void {
         core.focus(client, wm);
         core.arrange(monitor, wm);
         core.arrange(new_mon.?, wm);
+        wm.invalidateBarForMonitor(monitor);
+        wm.invalidateBarForMonitor(new_mon.?);
     } else {
         core.arrange(monitor, wm);
     }
@@ -745,8 +765,9 @@ pub fn resizemouse(wm: *WindowManager) void {
 
         switch (event.type) {
             xlib.MotionNotify => {
+                while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if ((motion.time - last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
                     continue;
                 }
                 last_time = motion.time;
@@ -765,6 +786,15 @@ pub fn resizemouse(wm: *WindowManager) void {
                     }
                 }
                 tiling.resize(client, client.x, client.y, new_width, new_height, true);
+            },
+            xlib.Expose => {
+                if (event.xexpose.count == 0) {
+                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                        bar.invalidate();
+                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
+                        _ = xlib.XFlush(wm.display.handle);
+                    }
+                }
             },
             xlib.ButtonRelease => {
                 done = true;
@@ -830,8 +860,9 @@ fn resizemouseTiled(wm: *WindowManager, monitor: *Monitor) void {
 
         switch (event.type) {
             xlib.MotionNotify => {
+                while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if ((motion.time - last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
                     continue;
                 }
                 last_time = motion.time;
@@ -846,6 +877,15 @@ fn resizemouseTiled(wm: *WindowManager, monitor: *Monitor) void {
                     core.arrange(monitor, wm);
                 }
             },
+            xlib.Expose => {
+                if (event.xexpose.count == 0) {
+                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                        bar.invalidate();
+                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
+                        _ = xlib.XFlush(wm.display.handle);
+                    }
+                }
+            },
             xlib.ButtonRelease => {
                 done = true;
             },
@@ -857,10 +897,15 @@ fn resizemouseTiled(wm: *WindowManager, monitor: *Monitor) void {
 }
 
 /// Config-loading callback for wm.reloadConfig().
-/// Re-initialises Lua and loads the config file (or falls back to defaults).
+/// Re-initialises Lua, loads the config file (or falls back to defaults),
+/// and closes the Lua VM immediately afterwards.
 pub fn reloadLoadConfig(wm: *WindowManager) void {
-    lua.deinit();
-    _ = lua.init(&wm.config);
+    if (!lua.init(&wm.config)) {
+        std.debug.print("reload failed to init lua, restoring defaults\n", .{});
+        config_mod.initializeDefaultConfig(&wm.config);
+        return;
+    }
+    defer lua.deinit();
 
     const loaded = if (wm.config_path) |path|
         lua.loadFile(path)
@@ -869,9 +914,9 @@ pub fn reloadLoadConfig(wm: *WindowManager) void {
 
     if (loaded) {
         if (wm.config_path) |path| {
-            std.debug.print("reloaded config from {s}\n", .{path});
+            log.debug("reloaded config from {s}\n", .{path});
         } else {
-            std.debug.print("reloaded config from ~/.config/oxwm/config.lua\n", .{});
+            log.debug("reloaded config from ~/.config/oxwm/config.lua\n", .{});
         }
     } else {
         std.debug.print("reload failed, restoring defaults\n", .{});
@@ -887,7 +932,7 @@ pub fn executeAction(action: config_mod.Action, int_arg: i32, str_arg: ?[]const 
         },
         .kill_client => killFocused(wm),
         .quit => {
-            std.debug.print("quit keybind pressed\n", .{});
+            log.debug("quit keybind pressed\n", .{});
             wm.running = false;
         },
         .reload_config => wm.reloadConfig(reloadLoadConfig),

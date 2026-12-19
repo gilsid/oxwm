@@ -9,6 +9,7 @@ const monitor_mod = @import("../monitor.zig");
 const wm_mod = @import("wm.zig");
 const events = @import("../x11/events.zig");
 const xlib = @import("../x11/xlib.zig");
+const log = @import("../log.zig");
 
 const WindowManager = wm_mod.WindowManager;
 
@@ -16,7 +17,7 @@ pub fn handleEvent(event: *xlib.XEvent, wm: *WindowManager) void {
     const event_type = events.getEventType(event);
 
     if (event_type == .button_press) {
-        std.debug.print("EVENT: button_press received type={d}\n", .{event.type});
+        log.debug("EVENT: button_press received type={d}\n", .{event.type});
     }
 
     switch (event_type) {
@@ -43,7 +44,7 @@ pub fn handleEvent(event: *xlib.XEvent, wm: *WindowManager) void {
 }
 
 fn handleMapRequest(event: *xlib.XMapRequestEvent, wm: *WindowManager) void {
-    std.debug.print("map_request: window=0x{x}\n", .{event.window});
+    log.debug("map_request: window=0x{x}\n", .{event.window});
 
     if (wm.getSystray()) |tray| {
         if (tray.isIconWindow(event.window)) return;
@@ -126,7 +127,6 @@ fn handleConfigureRequest(event: *xlib.XConfigureRequestEvent, wm: *WindowManage
         changes.stack_mode = event.detail;
         _ = xlib.XConfigureWindow(wm.display.handle, event.window, @intCast(event.value_mask), &changes);
     }
-    _ = xlib.XSync(wm.display.handle, xlib.False);
 }
 
 fn handleKeyPress(event: *xlib.XKeyEvent, wm: *WindowManager) void {
@@ -208,6 +208,7 @@ fn handleExpose(event: *xlib.XExposeEvent, wm: *WindowManager) void {
     if (bar_mod.windowToBar(wm.bars, event.window)) |bar| {
         bar.invalidate();
         bar.draw(wm.display.handle, wm.config, wm.blocks.items);
+        _ = xlib.XFlush(wm.display.handle);
     }
 }
 
@@ -216,6 +217,7 @@ fn handleConfigureNotify(event: *xlib.XConfigureEvent, wm: *WindowManager) void 
 
     const dirty = wm.updateGeom();
     if (dirty) {
+        wm.updateRootEventMask();
         wm.rebuildBars();
         var mon = wm.monitors;
         while (mon) |m| {
@@ -233,7 +235,7 @@ fn handleConfigureNotify(event: *xlib.XConfigureEvent, wm: *WindowManager) void 
 }
 
 fn handleButtonPress(event: *xlib.XButtonEvent, wm: *WindowManager) void {
-    std.debug.print("button_press: window=0x{x} subwindow=0x{x}\n", .{ event.window, event.subwindow });
+    log.debug("button_press: window=0x{x} subwindow=0x{x}\n", .{ event.window, event.subwindow });
 
     if (wm.getSystray()) |tray| {
         if (tray.handleButtonPress(event)) return;
@@ -342,7 +344,7 @@ fn handleDestroyNotify(event: *xlib.XDestroyWindowEvent, wm: *WindowManager) voi
     }
 
     const client = client_mod.windowToClient(wm.monitors, event.window) orelse return;
-    std.debug.print("destroy_notify: window=0x{x}\n", .{event.window});
+    log.debug("destroy_notify: window=0x{x}\n", .{event.window});
     core.unmanage(client, true, wm);
 }
 
@@ -355,7 +357,7 @@ fn handleUnmapNotify(event: *xlib.XUnmapEvent, wm: *WindowManager) void {
     }
 
     const client = client_mod.windowToClient(wm.monitors, event.window) orelse return;
-    std.debug.print("unmap_notify: window=0x{x}\n", .{event.window});
+    log.debug("unmap_notify: window=0x{x}\n", .{event.window});
     core.unmanage(client, false, wm);
 }
 
@@ -366,6 +368,9 @@ fn handleEnterNotify(event: *xlib.XCrossingEvent, wm: *WindowManager) void {
 
     const client = client_mod.windowToClient(wm.monitors, event.window);
     const target_mon = if (client) |c| c.monitor else monitor_mod.windowToMonitor(wm, event.window);
+    if (target_mon) |mon| {
+        if (core.scrollInMotion(mon, wm)) return;
+    }
     const selmon = wm.selected_monitor;
 
     if (target_mon != selmon) {
@@ -434,7 +439,11 @@ fn handlePropertyNotify(event: *xlib.XPropertyEvent, wm: *WindowManager) void {
         client.hints_valid = false;
     } else if (event.atom == xlib.XA_WM_HINTS) {
         core.updateWmHints(client, wm);
-        wm.invalidateBars();
+        if (client.monitor) |monitor| wm.invalidateBarForMonitor(monitor);
+    } else if (event.atom == wm.atoms.wm_protocols) {
+        client.protocols_valid = false;
+    } else if (event.atom == xlib.XA_WM_CLASS) {
+        client.class_valid = false;
     } else if (event.atom == xlib.XA_WM_NAME or event.atom == wm.atoms.net_wm_name) {
         core.updateTitle(client, wm);
         core.applyFullscreenRule(client, wm);
@@ -447,8 +456,18 @@ fn handleMappingNotify(event: *xlib.XMappingEvent, wm: *WindowManager) void {
     _ = xlib.XRefreshKeyboardMapping(event);
 
     if (event.request == xlib.MappingKeyboard or event.request == xlib.MappingModifier) {
+        const old_mask = wm.numlock_mask;
         wm.ungrabKeybinds();
         wm.grabKeybinds();
+        if (wm.numlock_mask != old_mask) {
+            var mon = wm.monitors;
+            while (mon) |m| : (mon = m.next) {
+                var c = m.clients;
+                while (c) |client| : (c = client.next) {
+                    core.grabbuttons(client, client == m.sel, wm);
+                }
+            }
+        }
     }
 }
 

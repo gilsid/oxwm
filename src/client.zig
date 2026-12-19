@@ -33,12 +33,29 @@ pub const Client = struct {
     never_focus: bool = false,
     old_state: bool = false,
     is_fullscreen: bool = false,
+    is_hidden: bool = false,
+    protocols_valid: bool = false,
+    supports_delete: bool = false,
+    supports_take_focus: bool = false,
+    class_valid: bool = false,
+    res_class: [64]u8 = std.mem.zeroes([64]u8),
+    res_class_len: u8 = 0,
+    res_name: [64]u8 = std.mem.zeroes([64]u8),
+    res_name_len: u8 = 0,
     scroll_width: f32 = 0,
     rule_fullscreen: bool = false,
     next: ?*Client = null,
     stack_next: ?*Client = null,
     monitor: ?*Monitor = null,
     window: xlib.Window = 0,
+
+    pub fn classSlice(self: *const Client) []const u8 {
+        return self.res_class[0..self.res_class_len];
+    }
+
+    pub fn instanceSlice(self: *const Client) []const u8 {
+        return self.res_name[0..self.res_name_len];
+    }
 };
 
 /// Initialises a new `Client` for the given X window.
