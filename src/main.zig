@@ -188,3 +188,12 @@ fn runAutostartCommands(wm: *WindowManager) !void {
     const commands = wm.config.autostart.items;
     for (commands) |cmd| actions.spawnCommand(wm, cmd);
 }
+
+test {
+    _ = @import("wm/core.zig");
+    _ = @import("wm/wm.zig");
+    _ = @import("config/lua.zig");
+    _ = @import("bar/blocks/blocks.zig");
+    _ = @import("bar/blocks/shell.zig");
+    _ = @import("input/gesture.zig");
+}

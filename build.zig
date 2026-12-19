@@ -35,8 +35,50 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
+    const test_step = b.step("test", "Run unit tests");
+    const unit_tests = addUnitTests(b, target, optimize, lua, lua_headers, exe_options, gestures);
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+
     const clean_step = b.step("clean", "Remove build artifacts");
     clean_step.dependOn(&b.addSystemCommand(&.{ "rm", "-rf", "zig-out", ".zig-cache" }).step);
+}
+
+fn addUnitTests(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    lua: *std.Build.Step.Compile,
+    lua_headers: std.Build.LazyPath,
+    options: *std.Build.Step.Options,
+    gestures: bool,
+) *std.Build.Step.Compile {
+    const unit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+
+    unit_tests.root_module.addOptions("build_options", options);
+    unit_tests.root_module.addAnonymousImport("templates/config.lua", .{
+        .root_source_file = b.path("templates/config.lua"),
+    });
+
+    unit_tests.use_lld = false;
+    addCImports(b, unit_tests.root_module, target, optimize, lua_headers, gestures);
+
+    unit_tests.root_module.linkLibrary(lua);
+    unit_tests.root_module.linkSystemLibrary("X11", .{});
+    unit_tests.root_module.linkSystemLibrary("Xinerama", .{});
+    unit_tests.root_module.linkSystemLibrary("Xft", .{});
+    unit_tests.root_module.linkSystemLibrary("fontconfig", .{});
+    if (gestures) {
+        unit_tests.root_module.linkSystemLibrary("libinput", .{});
+        unit_tests.root_module.linkSystemLibrary("libudev", .{});
+    }
+    return unit_tests;
 }
 
 fn isBsd(tag: std.Target.Os.Tag) bool {
