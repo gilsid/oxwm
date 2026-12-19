@@ -6,6 +6,7 @@ const handlers = @import("wm/handlers.zig");
 const window_manager = @import("wm/wm.zig");
 const config_mod = @import("config/config.zig");
 const lua = @import("config/lua.zig");
+const log = @import("log.zig");
 
 const WindowManager = window_manager.WindowManager;
 
@@ -43,11 +44,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    std.debug.print("oxwm starting\n", .{});
+    log.debug("oxwm starting\n", .{});
 
     var config = config_mod.Config.init(allocator);
 
     if (lua.init(&config)) {
+        defer lua.deinit();
+
         const loaded = if (std.Io.Dir.cwd().statFile(init.io, config_path, .{})) |_| blk: {
             break :blk lua.loadFile(config_path);
         } else |_| blk: {
@@ -56,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
         };
 
         if (loaded) {
-            std.debug.print("loaded config from {s}\n", .{config_path});
+            log.debug("loaded config from {s}\n", .{config_path});
         } else {
             std.debug.print("no config found, using defaults\n", .{});
             config_mod.initializeDefaultConfig(&config);
@@ -72,19 +75,18 @@ pub fn main(init: std.process.Init) !void {
     };
     defer wm.deinit();
 
-    std.debug.print("display opened: screen={d} root=0x{x}\n", .{ wm.display.screen, wm.display.root });
-    std.debug.print("successfully became window manager\n", .{});
-    std.debug.print("atoms initialized with EWMH support\n", .{});
+    log.debug("display opened: screen={d} root=0x{x}\n", .{ wm.display.screen, wm.display.root });
+    log.debug("successfully became window manager\n", .{});
+    log.debug("atoms initialized with EWMH support\n", .{});
 
     wm.grabKeybinds();
     wm.scanExistingWindows(window_manager.core.manage);
 
     try runAutostartCommands(&wm);
-    std.debug.print("entering event loop\n", .{});
+    log.debug("entering event loop\n", .{});
     wm.run(handlers.handleEvent, window_manager.core.tickAnimations, window_manager.core.handleGesture);
 
-    lua.deinit();
-    std.debug.print("oxwm exiting\n", .{});
+    log.debug("oxwm exiting\n", .{});
 }
 
 fn printHelp() void {

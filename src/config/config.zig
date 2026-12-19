@@ -270,6 +270,33 @@ pub const Config = struct {
         self.autostart.deinit(self.allocator);
     }
 
+    pub fn resetForReload(self: *Config) void {
+        self.keybinds.clearRetainingCapacity();
+        self.rules.clearRetainingCapacity();
+        self.blocks.clearRetainingCapacity();
+        self.buttons.clearRetainingCapacity();
+        self.autostart.clearRetainingCapacity();
+
+        const keybinds = self.keybinds;
+        const rules = self.rules;
+        const blocks = self.blocks;
+        const buttons = self.buttons;
+        const autostart = self.autostart;
+        const allocator = self.allocator;
+        var string_arena = self.string_arena;
+        _ = string_arena.reset(.retain_capacity);
+
+        self.* = Config{
+            .allocator = allocator,
+            .string_arena = string_arena,
+            .keybinds = keybinds,
+            .rules = rules,
+            .blocks = blocks,
+            .buttons = buttons,
+            .autostart = autostart,
+        };
+    }
+
     pub fn addKeybind(self: *Config, keybind: Keybind) !void {
         try self.keybinds.append(self.allocator, keybind);
     }
