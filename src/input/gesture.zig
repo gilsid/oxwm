@@ -31,9 +31,40 @@ pub const GestureError = error{
 
 pub const Gestures = if (enabled) LibinputGestures else StubGestures;
 
+pub const UpdateCoalescer = struct {
+    pending: ?Event = null,
+
+    pub fn push(self: *UpdateCoalescer, ev: Event) ?Event {
+        if (ev.kind == .update) {
+            if (self.pending) |*p| {
+                if (p.fingers == ev.fingers) {
+                    p.dx += ev.dx;
+                    p.dy += ev.dy;
+                    return null;
+                }
+                const flushed = p.*;
+                self.pending = ev;
+                return flushed;
+            }
+            self.pending = ev;
+            return null;
+        }
+        const flushed = self.pending;
+        self.pending = null;
+        return flushed;
+    }
+
+    pub fn flush(self: *UpdateCoalescer) ?Event {
+        const flushed = self.pending;
+        self.pending = null;
+        return flushed;
+    }
+};
+
 fn openRestricted(path: [*c]const u8, flags: c_int, user_data: ?*anyopaque) callconv(.c) c_int {
     _ = user_data;
-    const fd = open(path, flags);
+    const cloexec: c_int = @bitCast(std.c.O{ .CLOEXEC = true });
+    const fd = open(path, flags | cloexec);
     if (fd < 0) return -@as(c_int, @intCast(@intFromEnum(std.posix.errno(fd))));
     return fd;
 }
@@ -77,9 +108,11 @@ const LibinputGestures = struct {
         _ = c.udev_unref(self.udev);
     }
 
-    /// Drains pending libinput events and calls `callback` for every swipe.
+    /// Drains pending libinput events and calls `callback` for every swipe,
+    /// coalescing consecutive update events with the same finger count.
     pub fn dispatch(self: *LibinputGestures, context: anytype, comptime callback: fn (@TypeOf(context), Event) void) void {
         if (c.libinput_dispatch(self.li) != 0) return;
+        var coalescer: UpdateCoalescer = .{};
         while (c.libinput_get_event(self.li)) |event| {
             defer c.libinput_event_destroy(event);
             const kind: Kind = switch (c.libinput_event_get_type(event)) {
@@ -101,7 +134,15 @@ const LibinputGestures = struct {
                 .end => ev.cancelled = c.libinput_event_gesture_get_cancelled(gesture) != 0,
                 .begin => {},
             }
-            callback(context, ev);
+            if (coalescer.push(ev)) |flushed| {
+                callback(context, flushed);
+            }
+            if (ev.kind != .update) {
+                callback(context, ev);
+            }
+        }
+        if (coalescer.flush()) |flushed| {
+            callback(context, flushed);
         }
     }
 };
@@ -122,3 +163,26 @@ const StubGestures = struct {
         _ = callback;
     }
 };
+
+test "UpdateCoalescer combines consecutive updates and flushes on boundary" {
+    const testing = std.testing;
+    var c_state: UpdateCoalescer = .{};
+
+    try testing.expectEqual(@as(?Event, null), c_state.push(.{ .kind = .update, .fingers = 3, .dx = 1.5, .dy = -0.5 }));
+    try testing.expectEqual(@as(?Event, null), c_state.push(.{ .kind = .update, .fingers = 3, .dx = 2.5, .dy = 1.0 }));
+
+    const finger_flush = c_state.push(.{ .kind = .update, .fingers = 4, .dx = 0.5, .dy = 0.25 }).?;
+    try testing.expectEqual(Kind.update, finger_flush.kind);
+    try testing.expectEqual(@as(u32, 3), finger_flush.fingers);
+    try testing.expectEqual(@as(f64, 4.0), finger_flush.dx);
+    try testing.expectEqual(@as(f64, 0.5), finger_flush.dy);
+
+    const end_flush = c_state.push(.{ .kind = .end, .fingers = 4 }).?;
+    try testing.expectEqual(@as(u32, 4), end_flush.fingers);
+    try testing.expectEqual(@as(f64, 0.5), end_flush.dx);
+    try testing.expectEqual(@as(?Event, null), c_state.flush());
+
+    try testing.expectEqual(@as(?Event, null), c_state.push(.{ .kind = .update, .fingers = 3, .dx = -3.0, .dy = 0.0 }));
+    const begin_flush = c_state.push(.{ .kind = .begin, .fingers = 3 }).?;
+    try testing.expectEqual(@as(f64, -3.0), begin_flush.dx);
+}
