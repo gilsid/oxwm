@@ -262,7 +262,6 @@ pub fn resizeClient(client: *Client, target_x: i32, target_y: i32, target_width:
     );
 
     sendConfigure(client);
-    _ = xlib.XSync(display, xlib.False);
 }
 
 pub fn sendConfigure(client: *Client) void {

@@ -147,7 +147,12 @@ pub fn scroll(monitor: *Monitor) void {
         if (is_visible) {
             tiling.resize(client, x_pos, y_pos, width - border, geo.available_h - border, false);
         } else {
-            tiling.resizeClient(client, -2 * (width + border), y_pos, width - border, geo.available_h - border);
+            const off_x = -2 * (width + border);
+            const target_w = width - border;
+            const target_h = geo.available_h - border;
+            if (client.x != off_x or client.y != y_pos or client.width != target_w or client.height != target_h) {
+                tiling.resizeClient(client, off_x, y_pos, target_w, target_h);
+            }
         }
         x_pos += width + geo.inner;
     }
