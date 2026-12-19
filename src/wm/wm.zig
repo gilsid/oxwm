@@ -19,6 +19,7 @@ const scrolling = @import("../layouts/scrolling.zig");
 const grid = @import("../layouts/grid.zig");
 const dwindle = @import("../layouts/dwindle.zig");
 const gesture_mod = @import("../input/gesture.zig");
+const log = @import("../log.zig");
 
 pub const core = @import("core.zig");
 pub const actions = @import("actions.zig");
@@ -124,6 +125,13 @@ pub const WindowManager = struct {
 
     /// Head of the linked list of status bars (one per monitor).
     bars: ?*Bar,
+    /// Shared Xft font borrowed by bars and the keybind overlay.
+    font: ?*xlib.XftFont,
+    /// Shared status bar blocks updated once per interval across all monitors.
+    blocks: std.ArrayList(blocks_mod.Block),
+    pending_reap: std.ArrayListUnmanaged(std.posix.pid_t),
+    next_block_update_ms: i64,
+    blocks_generation: u64,
 
     chord: ChordState,
 
@@ -174,6 +182,11 @@ pub const WindowManager = struct {
             .monitors = null,
             .selected_monitor = null,
             .bars = null,
+            .font = null,
+            .blocks = .empty,
+            .pending_reap = .empty,
+            .next_block_update_ms = 0,
+            .blocks_generation = 0,
             .chord = .{},
             .overlay = null,
             .scroll_animation = .{},
@@ -185,12 +198,32 @@ pub const WindowManager = struct {
             .last_motion_monitor = null,
         };
 
+        wm.font = wm.openSharedFont();
         wm.setupMonitors();
+        wm.updateRootEventMask();
+        wm.setupBlocks();
         wm.setupBars();
-        wm.setupOverlay();
         wm.syncGestures();
 
         return wm;
+    }
+
+    pub fn openSharedFont(self: *WindowManager) ?*xlib.XftFont {
+        const font_name_z = self.allocator.dupeSentinel(u8, self.config.font, 0) catch return null;
+        defer self.allocator.free(font_name_z);
+        return xlib.XftFontOpenName(self.display.handle, self.display.screen, font_name_z);
+    }
+
+    pub fn closeSharedFont(self: *WindowManager) void {
+        if (self.font) |font| {
+            xlib.XftFontClose(self.display.handle, font);
+            self.font = null;
+        }
+    }
+
+    pub fn updateRootEventMask(self: *WindowManager) void {
+        const multi_monitor = self.monitors != null and self.monitors.?.next != null;
+        self.display.setRootEventMask(multi_monitor);
     }
 
     pub fn syncGestures(self: *WindowManager) void {
@@ -200,7 +233,7 @@ pub const WindowManager = struct {
                 std.debug.print("touchpad gestures unavailable: {s}\n", .{@errorName(err)});
                 break :blk null;
             };
-            if (self.gestures != null) std.debug.print("touchpad gestures enabled\n", .{});
+            if (self.gestures != null) log.debug("touchpad gestures enabled\n", .{});
         } else if (!self.config.gesture_enabled and self.gestures != null) {
             self.gestures.?.deinit();
             self.gestures = null;
@@ -210,6 +243,11 @@ pub const WindowManager = struct {
 
     /// Release all allocated memory owned by the WM.
     pub fn deinit(self: *WindowManager) void {
+        self.clearBlocks();
+        self.blocks.deinit(self.allocator);
+        self.reapPendingChildren();
+        self.pending_reap.deinit(self.allocator);
+
         if (self.gestures) |*gestures| {
             gestures.deinit();
             self.gestures = null;
@@ -222,6 +260,8 @@ pub const WindowManager = struct {
             o.deinit(self.allocator);
             self.overlay = null;
         }
+
+        self.closeSharedFont();
 
         var mon = self.monitors;
         while (mon) |m| {
@@ -479,7 +519,7 @@ pub const WindowManager = struct {
         bar_mod.destroyBars(self.bars, self.display.handle);
         self.bars = null;
         self.setupBars();
-        self.rebuildBarBlocks();
+        self.invalidateBars();
     }
 
     fn initMonitorGaps(self: *WindowManager, mon: *Monitor) void {
@@ -503,7 +543,55 @@ pub const WindowManager = struct {
         }
     }
 
+    pub fn setupBlocks(self: *WindowManager) void {
+        self.clearBlocks();
+        if (self.config.blocks.items.len > 0) {
+            for (self.config.blocks.items) |cfg_block| {
+                if (cfg_block.block_type != .systray) {
+                    self.blocks.append(self.allocator, configBlockToBarBlock(cfg_block)) catch {};
+                }
+            }
+        } else {
+            self.blocks.append(self.allocator, blocks_mod.Block.initRam("", 5, 0x7aa2f7, true)) catch {};
+            self.blocks.append(self.allocator, blocks_mod.Block.initStatic(" | ", 0x666666, false)) catch {};
+            self.blocks.append(self.allocator, blocks_mod.Block.initDatetime("", "%H:%M", 1, 0x0db9d7, true)) catch {};
+        }
+        self.next_block_update_ms = 0;
+    }
+
+    pub fn clearBlocks(self: *WindowManager) void {
+        for (self.blocks.items) |*block| {
+            block.deinit(&self.pending_reap, self.allocator);
+        }
+        self.blocks.clearRetainingCapacity();
+        self.blocks_generation +%= 1;
+    }
+
+    pub fn reapPendingChildren(self: *WindowManager) void {
+        var i: usize = self.pending_reap.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pid = self.pending_reap.items[i];
+            const res = std.c.waitpid(pid, null, std.c.W.NOHANG);
+            if (res == pid or res < 0) {
+                _ = self.pending_reap.swapRemove(i);
+            }
+        }
+        for (self.blocks.items) |*block| {
+            block.reapShell();
+        }
+    }
+
+    pub fn anyBarVisible(self: *const WindowManager) bool {
+        var current = self.bars;
+        while (current) |bar| : (current = bar.next) {
+            if (bar.monitor.show_bar) return true;
+        }
+        return false;
+    }
+
     pub fn setupBars(self: *WindowManager) void {
+        const font = self.font orelse return;
         var current_monitor = self.monitors;
         var last_bar: ?*Bar = null;
         var is_first_bar = true;
@@ -516,6 +604,7 @@ pub const WindowManager = struct {
                 self.display.screen,
                 monitor,
                 self.config,
+                font,
                 is_first_bar and want_systray,
             ) orelse {
                 current_monitor = monitor.next;
@@ -527,7 +616,11 @@ pub const WindowManager = struct {
                 tiling.setBarHeight(bar.height);
             }
 
-            self.populateBarBlocks(bar);
+            for (self.config.blocks.items) |cfg_block| {
+                if (cfg_block.block_type == .systray) {
+                    bar.setSystrayConfig(cfg_block.underline, cfg_block.color);
+                }
+            }
 
             if (last_bar) |prev| {
                 prev.next = bar;
@@ -536,41 +629,38 @@ pub const WindowManager = struct {
             }
             last_bar = bar;
 
-            std.debug.print("bar created for monitor {d}\n", .{monitor.num});
+            log.debug("bar created for monitor {d}\n", .{monitor.num});
             current_monitor = monitor.next;
         }
     }
 
-    pub fn populateBarBlocks(self: *WindowManager, bar: *Bar) void {
-        if (self.config.blocks.items.len > 0) {
-            for (self.config.blocks.items) |cfg_block| {
-                if (cfg_block.block_type == .systray) {
-                    bar.setSystrayConfig(cfg_block.underline, cfg_block.color);
-                } else {
-                    bar.addBlock(configBlockToBarBlock(cfg_block));
-                }
-            }
-        } else {
-            bar.addBlock(blocks_mod.Block.initRam("", 5, 0x7aa2f7, true));
-            bar.addBlock(blocks_mod.Block.initStatic(" | ", 0x666666, false));
-            bar.addBlock(blocks_mod.Block.initDatetime("", "%H:%M", 1, 0x0db9d7, true));
-        }
-    }
-
-    fn setupOverlay(self: *WindowManager) void {
+    pub fn ensureOverlay(self: *WindowManager) ?*overlay_mod.KeybindOverlay {
+        if (self.overlay) |o| return o;
+        const font = self.font orelse return null;
         self.overlay = overlay_mod.KeybindOverlay.init(
             self.display.handle,
             self.display.screen,
             self.display.root,
-            self.config.font,
+            font,
             self.allocator,
         );
+        return self.overlay;
     }
 
     // Wrap free functions in `bar_mod` with `self.bars` passed in.
 
     pub fn invalidateBars(self: *WindowManager) void {
         bar_mod.invalidateBars(self.bars);
+    }
+
+    pub fn invalidateBarForMonitor(self: *WindowManager, monitor: *Monitor) void {
+        var current = self.bars;
+        while (current) |bar| : (current = bar.next) {
+            if (bar.monitor == monitor) {
+                bar.invalidate();
+                return;
+            }
+        }
     }
 
     pub fn windowToBar(self: *WindowManager, win: xlib.Window) ?*Bar {
@@ -650,7 +740,7 @@ pub const WindowManager = struct {
             }
         }
 
-        std.debug.print("grabbed {d} keybinds from config\n", .{self.config.keybinds.items.len});
+        log.debug("grabbed {d} keybinds from config\n", .{self.config.keybinds.items.len});
     }
 
     pub fn ungrabKeybinds(self: *WindowManager) void {
@@ -744,10 +834,14 @@ pub const WindowManager = struct {
         tickFn: fn (*WindowManager) void,
         gestureFn: fn (*WindowManager, gesture_mod.Event) void,
     ) void {
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = self.x11_fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 },
-        };
+        const max_poll_shell_fds = 64;
+        var fds: [2 + max_poll_shell_fds]std.posix.pollfd = undefined;
+        fds[0] = .{ .fd = self.x11_fd, .events = std.posix.POLL.IN, .revents = 0 };
+        fds[1] = .{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 };
+        var shell_block_indices: [max_poll_shell_fds]usize = undefined;
+        var prev_shell_count: usize = 0;
+        var prev_blocks_gen: u64 = self.blocks_generation;
+        var first_pass = true;
 
         _ = xlib.XSync(self.display.handle, xlib.False);
 
@@ -758,21 +852,97 @@ pub const WindowManager = struct {
             }
 
             if (self.gestures) |*gestures| {
-                gestures.dispatch(self, gestureFn);
+                if (first_pass or (fds[1].revents & std.posix.POLL.IN) != 0) {
+                    gestures.dispatch(self, gestureFn);
+                }
+            }
+            first_pass = false;
+
+            if (prev_blocks_gen == self.blocks_generation) {
+                var block_changed = false;
+                for (0..prev_shell_count) |i| {
+                    const revents = fds[2 + i].revents;
+                    if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) == 0) continue;
+                    const idx = shell_block_indices[i];
+                    if (idx < self.blocks.items.len and self.blocks.items[idx].shellFd() == fds[2 + i].fd) {
+                        if (self.blocks.items[idx].pollShell()) {
+                            block_changed = true;
+                        }
+                    }
+                }
+                if (block_changed) self.invalidateBars();
             }
 
+            self.reapPendingChildren();
             tickFn(self);
+
+            const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+            if (self.anyBarVisible() and now_ms >= self.next_block_update_ms) {
+                var close_fds_buf: [2]std.posix.fd_t = undefined;
+                var close_fds_len: usize = 0;
+                if (self.x11_fd >= 0) {
+                    close_fds_buf[close_fds_len] = self.x11_fd;
+                    close_fds_len += 1;
+                }
+                if (self.gestures) |g| {
+                    if (g.fd >= 0) {
+                        close_fds_buf[close_fds_len] = g.fd;
+                        close_fds_len += 1;
+                    }
+                }
+                const close_fds = close_fds_buf[0..close_fds_len];
+
+                var block_changed = false;
+                var next_due: i64 = std.math.maxInt(i64);
+                for (self.blocks.items) |*block| {
+                    if (block.update(self.io, now_ms, close_fds)) {
+                        block_changed = true;
+                    }
+                    if (block.nextUpdateMs(now_ms)) |due| {
+                        if (due < next_due) next_due = due;
+                    }
+                }
+                if (block_changed) self.invalidateBars();
+                self.next_block_update_ms = next_due;
+            }
 
             var current_bar = self.bars;
             while (current_bar) |bar| {
-                bar.updateBlocks(self.io, self.allocator);
-                bar.draw(self.display.handle, self.config);
+                bar.draw(self.display.handle, self.config, self.blocks.items);
                 current_bar = bar.next;
             }
 
-            fds[1].fd = if (self.gestures) |gestures| gestures.fd else -1;
-            const poll_timeout: i32 = if (self.scroll_animation.isActive()) 16 else 1000;
-            _ = std.posix.poll(&fds, poll_timeout) catch 0;
+            _ = xlib.XFlush(self.display.handle);
+
+            if (xlib.XPending(self.display.handle) > 0) {
+                fds[1].revents = 0;
+                prev_shell_count = 0;
+                prev_blocks_gen = self.blocks_generation;
+                continue;
+            }
+
+            fds[0] = .{ .fd = self.x11_fd, .events = std.posix.POLL.IN, .revents = 0 };
+            fds[1] = .{ .fd = if (self.gestures) |gestures| gestures.fd else -1, .events = std.posix.POLL.IN, .revents = 0 };
+            var nfds: usize = 2;
+            prev_shell_count = 0;
+            for (self.blocks.items, 0..) |*block, idx| {
+                if (prev_shell_count >= max_poll_shell_fds) break;
+                if (block.shellFd()) |sfd| {
+                    fds[nfds] = .{ .fd = sfd, .events = std.posix.POLL.IN, .revents = 0 };
+                    shell_block_indices[prev_shell_count] = idx;
+                    prev_shell_count += 1;
+                    nfds += 1;
+                }
+            }
+            prev_blocks_gen = self.blocks_generation;
+
+            const poll_timeout = computePollTimeoutMs(
+                self.scroll_animation.isActive(),
+                self.anyBarVisible(),
+                self.next_block_update_ms,
+                now_ms,
+            );
+            _ = std.posix.poll(fds[0..nfds], poll_timeout) catch 0;
         }
     }
 
@@ -784,40 +954,56 @@ pub const WindowManager = struct {
         self: *WindowManager,
         loadFn: fn (*WindowManager) void,
     ) void {
-        std.debug.print("reloading config...\n", .{});
+        log.debug("reloading config...\n", .{});
 
         self.ungrabKeybinds();
+        self.clearBlocks();
 
-        self.config.keybinds.clearRetainingCapacity();
-        self.config.buttons.clearRetainingCapacity();
-        self.config.rules.clearRetainingCapacity();
-        self.config.blocks.clearRetainingCapacity();
+        bar_mod.destroyBars(self.bars, self.display.handle);
+        self.bars = null;
+        if (self.overlay) |o| {
+            o.deinit(self.allocator);
+            self.overlay = null;
+        }
+        self.closeSharedFont();
+
+        self.config.resetForReload();
 
         loadFn(self);
 
         var mon = self.monitors;
         while (mon) |m| : (mon = m.next) {
             m.scroll_default_width = self.config.scroll_default_width;
+            self.initMonitorGaps(m);
         }
         self.syncGestures();
 
-        bar_mod.destroyBars(self.bars, self.display.handle);
-        self.bars = null;
+        self.font = self.openSharedFont();
+        self.setupBlocks();
         self.setupBars();
-        self.rebuildBarBlocks();
+        self.next_block_update_ms = 0;
 
         self.grabKeybinds();
     }
-
-    fn rebuildBarBlocks(self: *WindowManager) void {
-        var current_bar = self.bars;
-        while (current_bar) |bar| {
-            bar.clearBlocks();
-            self.populateBarBlocks(bar);
-            current_bar = bar.next;
-        }
-    }
 };
+
+pub fn computePollTimeoutMs(animation_active: bool, any_bar_visible: bool, next_block_update_ms: i64, now_ms: i64) i32 {
+    if (animation_active) return 16;
+    if (!any_bar_visible or next_block_update_ms == std.math.maxInt(i64)) return -1;
+    if (next_block_update_ms <= now_ms) return 0;
+    const diff = next_block_update_ms - now_ms;
+    return @intCast(@min(diff, @as(i64, std.math.maxInt(i32))));
+}
+
+test "computePollTimeoutMs handles animation, hidden bars, static bars, and deadlines" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(i32, 16), computePollTimeoutMs(true, true, 5000, 1000));
+    try testing.expectEqual(@as(i32, 16), computePollTimeoutMs(true, false, 5000, 1000));
+    try testing.expectEqual(@as(i32, -1), computePollTimeoutMs(false, false, 5000, 1000));
+    try testing.expectEqual(@as(i32, -1), computePollTimeoutMs(false, true, std.math.maxInt(i64), 1000));
+    try testing.expectEqual(@as(i32, 0), computePollTimeoutMs(false, true, 1000, 1500));
+    try testing.expectEqual(@as(i32, 4200), computePollTimeoutMs(false, true, 5200, 1000));
+}
 
 fn configHasSystray(config: Config) bool {
     for (config.blocks.items) |block| {

@@ -12,6 +12,16 @@ const Monitor = monitor_mod.Monitor;
 const Block = blocks_mod.Block;
 pub const Systray = systray_mod.Systray;
 
+pub const BlockRect = struct {
+    x_start: i32 = 0,
+    x_end: i32 = 0,
+};
+
+const CachedXftColor = struct {
+    rgb: u32,
+    xft: xlib.XftColor,
+};
+
 fn getLayoutSymbol(layout_index: u32, config: config_mod.Config) []const u8 {
     const layout = std.enums.fromInt(config_mod.Layouts, layout_index) orelse return "[?]";
     return switch (layout) {
@@ -24,17 +34,34 @@ fn getLayoutSymbol(layout_index: u32, config: config_mod.Config) []const u8 {
     };
 }
 
+fn computeOccupiedTags(monitor: *Monitor) u32 {
+    var occupied: u32 = 0;
+    var current = monitor.clients;
+    while (current) |client| {
+        occupied |= client.tags;
+        current = client.next;
+    }
+    return occupied;
+}
+
 pub const Bar = struct {
     window: xlib.Window,
     pixmap: xlib.Pixmap,
     graphics_context: xlib.GC,
     xft_draw: ?*xlib.XftDraw,
+    screen: c_int,
+    visual: *xlib.Visual,
+    colormap: xlib.Colormap,
     width: i32,
     height: i32,
     monitor: *Monitor,
 
-    font: ?*xlib.XftFont,
+    font: *xlib.XftFont,
     font_height: i32,
+    tag_widths: [12]i32,
+    layout_widths: [6]i32,
+    color_cache: [32]CachedXftColor,
+    color_cache_len: usize,
 
     scheme_normal: ColorScheme,
     scheme_selected: ColorScheme,
@@ -43,15 +70,15 @@ pub const Bar = struct {
     hide_vacant_tags: bool,
 
     allocator: std.mem.Allocator,
-    blocks: std.ArrayList(Block),
+    block_rects: std.ArrayList(BlockRect),
     needs_redraw: bool,
     next: ?*Bar,
     systray: ?*Systray,
     systray_underline: bool,
     systray_color: u32,
 
-    /// Creates a bar window for `monitor` using the given config.
-    /// Returns null on allocation failure or if the font cannot be loaded.
+    /// Creates a bar window for `monitor` using the given config and borrowed `font`.
+    /// Returns null on allocation failure or invalid bar position.
     /// If `with_systray` is true, this bar will host the system tray.
     pub fn create(
         allocator: std.mem.Allocator,
@@ -59,6 +86,7 @@ pub const Bar = struct {
         screen: c_int,
         monitor: *Monitor,
         config: config_mod.Config,
+        font: *xlib.XftFont,
         with_systray: bool,
     ) ?*Bar {
         const bar = allocator.create(Bar) catch return null;
@@ -68,19 +96,7 @@ pub const Bar = struct {
         const depth = xlib.XDefaultDepth(display, screen);
         const root = xlib.XRootWindow(display, screen);
 
-        const font_name_z = allocator.dupeSentinel(u8, config.font, 0) catch {
-            allocator.destroy(bar);
-            return null;
-        };
-        defer allocator.free(font_name_z);
-
-        const font = xlib.XftFontOpenName(display, screen, font_name_z);
-        if (font == null) {
-            allocator.destroy(bar);
-            return null;
-        }
-
-        const font_height = font.*.ascent + font.*.descent;
+        const font_height = font.ascent + font.descent;
         const bar_height: i32 = @intCast(@as(i32, font_height) + 8);
 
         var bar_y: i32 = 0;
@@ -92,6 +108,7 @@ pub const Bar = struct {
             bar_y = monitor.mon_y + monitor.mon_h - bar_height;
             monitor.win_y = monitor.mon_y;
         } else {
+            allocator.destroy(bar);
             return null;
         }
 
@@ -135,24 +152,39 @@ pub const Bar = struct {
             .pixmap = pixmap,
             .graphics_context = graphics_context,
             .xft_draw = xft_draw,
+            .screen = screen,
+            .visual = visual,
+            .colormap = colormap,
             .width = monitor.mon_w,
             .height = bar_height,
             .monitor = monitor,
             .font = font,
             .font_height = font_height,
+            .tag_widths = @splat(0),
+            .layout_widths = @splat(0),
+            .color_cache = undefined,
+            .color_cache_len = 0,
             .scheme_normal = config.scheme_normal,
             .scheme_selected = config.scheme_selected,
             .scheme_occupied = config.scheme_occupied,
             .scheme_urgent = config.scheme_urgent,
             .hide_vacant_tags = config.hide_vacant_tags,
             .allocator = allocator,
-            .blocks = .empty,
+            .block_rects = .empty,
             .needs_redraw = true,
             .next = null,
             .systray = systray,
             .systray_underline = false,
             .systray_color = 0xffffff,
         };
+
+        const tag_limit = @min(config.tag_count, @as(u32, @intCast(bar.tag_widths.len)));
+        for (config.tags[0..tag_limit], 0..) |tag, index| {
+            bar.tag_widths[index] = bar.textWidth(display, tag);
+        }
+        for (0..bar.layout_widths.len) |lt_idx| {
+            bar.layout_widths[lt_idx] = bar.textWidth(display, getLayoutSymbol(@intCast(lt_idx), config));
+        }
 
         monitor.bar_win = window;
         monitor.win_h = monitor.mon_h - bar_height;
@@ -161,21 +193,22 @@ pub const Bar = struct {
     }
 
     /// Destroys the bar's X resources and frees the allocation.
+    /// Does not close the borrowed `font`.
     pub fn destroy(self: *Bar, display: *xlib.Display) void {
         if (self.systray) |tray| tray.deinit();
 
+        for (self.color_cache[0..self.color_cache_len]) |*entry| {
+            xlib.XftColorFree(display, self.visual, self.colormap, &entry.xft);
+        }
+        self.color_cache_len = 0;
+
         if (self.xft_draw) |xft_draw| xlib.XftDrawDestroy(xft_draw);
-        if (self.font) |font| xlib.XftFontClose(display, font);
 
         _ = xlib.XFreeGC(display, self.graphics_context);
         _ = xlib.XFreePixmap(display, self.pixmap);
         _ = xlib.c.XDestroyWindow(display, self.window);
-        self.blocks.deinit(self.allocator);
+        self.block_rects.deinit(self.allocator);
         self.allocator.destroy(self);
-    }
-
-    pub fn addBlock(self: *Bar, block: Block) void {
-        self.blocks.append(self.allocator, block) catch {};
     }
 
     pub fn setSystrayConfig(self: *Bar, underline: bool, col: u32) void {
@@ -183,17 +216,13 @@ pub const Bar = struct {
         self.systray_color = col;
     }
 
-    pub fn clearBlocks(self: *Bar) void {
-        self.blocks.clearRetainingCapacity();
-    }
-
     pub fn invalidate(self: *Bar) void {
         self.needs_redraw = true;
     }
 
-    /// Redraws the bar if marked dirty. Tags are taken from `config.tags`
-    pub fn draw(self: *Bar, display: *xlib.Display, config: config_mod.Config) void {
-        if (!self.needs_redraw) return;
+    /// Redraws the bar if marked dirty and visible. Tags are taken from `config.tags`.
+    pub fn draw(self: *Bar, display: *xlib.Display, config: config_mod.Config, blocks: []Block) void {
+        if (!self.needs_redraw or !self.monitor.show_bar) return;
 
         self.fillRect(display, 0, 0, self.width, self.height, self.scheme_normal.background);
 
@@ -201,11 +230,14 @@ pub const Bar = struct {
         const padding: i32 = 8;
         const monitor = self.monitor;
         const current_tags = monitor.tagset[monitor.sel_tags];
+        const occupied_tags = computeOccupiedTags(monitor);
+        const text_y = @divTrunc(self.height + self.font_height, 2) - 4;
 
-        for (config.tags[0..config.tag_count], 0..) |tag, index| {
+        const tag_limit = @min(config.tag_count, @as(u32, @intCast(self.tag_widths.len)));
+        for (config.tags[0..tag_limit], 0..) |tag, index| {
             const tag_mask: u32 = @as(u32, 1) << @intCast(index);
             const is_selected = (current_tags & tag_mask) != 0;
-            const is_occupied = hasClientsOnTag(monitor, tag_mask);
+            const is_occupied = (occupied_tags & tag_mask) != 0;
 
             if (self.hide_vacant_tags and !is_occupied and !is_selected) continue;
 
@@ -216,14 +248,13 @@ pub const Bar = struct {
             else
                 self.scheme_normal;
 
-            const tag_text_width = self.textWidth(display, tag);
+            const tag_text_width = self.tag_widths[index];
             const tag_width = tag_text_width + padding * 2;
 
             if (is_selected) {
                 self.fillRect(display, x_position, self.height - 3, tag_width, 3, scheme.border);
             }
 
-            const text_y = @divTrunc(self.height + self.font_height, 2) - 4;
             self.drawText(display, x_position + padding, text_y, tag, scheme.foreground);
             x_position += tag_width;
         }
@@ -231,29 +262,46 @@ pub const Bar = struct {
         x_position += padding;
 
         const layout_symbol = getLayoutSymbol(monitor.sel_lt, config);
-        self.drawText(display, x_position, @divTrunc(self.height + self.font_height, 2) - 4, layout_symbol, self.scheme_normal.foreground);
-        x_position += self.textWidth(display, layout_symbol) + padding;
+        self.drawText(display, x_position, text_y, layout_symbol, self.scheme_normal.foreground);
+        const layout_width = if (monitor.sel_lt < self.layout_widths.len)
+            self.layout_widths[monitor.sel_lt]
+        else
+            self.textWidth(display, layout_symbol);
+        x_position += layout_width + padding;
 
         if (config.scroll_indicator and monitor.sel_lt == @intFromEnum(config_mod.Layouts.scrolling)) {
             x_position += self.drawScrollIndicator(display, x_position, config.scroll_indicator_width) + padding;
+        }
+
+        if (self.block_rects.items.len != blocks.len) {
+            self.block_rects.resize(self.allocator, blocks.len) catch {};
         }
 
         const systray_width: i32 = if (self.systray) |tray| tray.width() else 0;
         var block_x: i32 = self.width - padding - systray_width;
         if (systray_width > 0) block_x -= padding;
 
-        var block_index: usize = self.blocks.items.len;
+        var block_index: usize = blocks.len;
         while (block_index > 0) {
             block_index -= 1;
-            const block = &self.blocks.items[block_index];
+            const block = &blocks[block_index];
             const content = block.getContent();
-            const content_width = self.textWidth(display, content);
+            const content_width = if (block.cached_width >= 0) block.cached_width else blk: {
+                const w = self.textWidth(display, content);
+                block.cached_width = w;
+                break :blk w;
+            };
             block_x -= content_width;
-            block.x_start = block_x;
-            block.x_end = block_x + content_width;
-            self.drawText(display, block_x, @divTrunc(self.height + self.font_height, 2) - 4, content, block.color());
+            if (block_index < self.block_rects.items.len) {
+                self.block_rects.items[block_index] = .{
+                    .x_start = block_x,
+                    .x_end = block_x + content_width,
+                };
+            }
+            const col: u32 = @intCast(block.color());
+            self.drawText(display, block_x, text_y, content, col);
             if (block.underline) {
-                self.fillRect(display, block_x, self.height - 2, content_width, 2, block.color());
+                self.fillRect(display, block_x, self.height - 2, content_width, 2, col);
             }
             block_x -= padding;
         }
@@ -267,29 +315,27 @@ pub const Bar = struct {
         }
 
         _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, 0, 0, @intCast(self.width), @intCast(self.height), 0, 0);
-        _ = xlib.XSync(display, xlib.False);
-
         self.needs_redraw = false;
     }
 
     /// Returns the index of the tag the user clicked on, or null if the
     /// click was outside the tag area.
-    pub fn handleClick(self: *Bar, display: *xlib.Display, click_x: i32, config: config_mod.Config) ?usize {
+    pub fn handleClick(self: *Bar, click_x: i32, config: config_mod.Config) ?usize {
         var x_position: i32 = 0;
         const padding: i32 = 8;
         const monitor = self.monitor;
         const current_tags = monitor.tagset[monitor.sel_tags];
+        const occupied_tags = computeOccupiedTags(monitor);
 
-        for (config.tags[0..config.tag_count], 0..) |tag, index| {
+        const tag_limit = @min(config.tag_count, @as(u32, @intCast(self.tag_widths.len)));
+        for (0..tag_limit) |index| {
             const tag_mask = @as(u32, 1) << @intCast(index);
             const is_selected = (current_tags & tag_mask) != 0;
-            const is_occupied = hasClientsOnTag(monitor, tag_mask);
+            const is_occupied = (occupied_tags & tag_mask) != 0;
 
             if (self.hide_vacant_tags and !is_occupied and !is_selected) continue;
 
-            const tag_text_width = self.textWidth(display, tag);
-            const tag_width = tag_text_width + padding * 2;
-
+            const tag_width = self.tag_widths[index] + padding * 2;
             if (click_x >= x_position and click_x < x_position + tag_width) {
                 return index;
             }
@@ -299,31 +345,23 @@ pub const Bar = struct {
     }
 
     /// Returns the click action of the block the user clicked on, or null.
-    pub fn handleBlockClick(self: *Bar, click_x: i32) ?config_mod.ClickAction {
-        for (self.blocks.items) |*block| {
-            if (block.click != null and click_x >= block.x_start and click_x < block.x_end) {
+    pub fn handleBlockClick(self: *const Bar, click_x: i32, blocks: []const Block) ?config_mod.ClickAction {
+        const count = @min(blocks.len, self.block_rects.items.len);
+        for (blocks[0..count], self.block_rects.items[0..count]) |block, rect| {
+            if (block.click != null and click_x >= rect.x_start and click_x < rect.x_end) {
                 return block.click;
             }
         }
         return null;
     }
 
-    /// Updates all blocks and marks the bar dirty if any block changed.
-    pub fn updateBlocks(self: *Bar, io: std.Io, gpa: std.mem.Allocator) void {
-        var changed = false;
-        for (self.blocks.items) |*block| {
-            if (block.update(io, gpa)) changed = true;
-        }
-        if (changed) self.needs_redraw = true;
-    }
-
-    /// toggle-able minimap on bar to indicate your scrolling position 
+    /// toggle-able minimap on bar to indicate your scrolling position
     /// (similar to waybar per Fedesito's request)
     fn drawScrollIndicator(
         self: *Bar,
         display: *xlib.Display,
         x: i32,
-        configured_width: i32
+        configured_width: i32,
     ) i32 {
         const monitor = self.monitor;
         const geo = scrolling.geometry(monitor);
@@ -362,26 +400,42 @@ pub const Bar = struct {
         _ = xlib.XFillRectangle(display, self.pixmap, self.graphics_context, x, y, @intCast(width), @intCast(height));
     }
 
-    fn drawText(self: *Bar, display: *xlib.Display, x: i32, y: i32, text: []const u8, color: c_ulong) void {
-        if (self.xft_draw == null or self.font == null) return;
+    fn lookupOrAllocColor(self: *Bar, display: *xlib.Display, rgb: u32) ?struct { xft: xlib.XftColor, cached: bool } {
+        for (self.color_cache[0..self.color_cache_len]) |entry| {
+            if (entry.rgb == rgb) return .{ .xft = entry.xft, .cached = true };
+        }
 
         var xft_color: xlib.XftColor = undefined;
-        var render_color: xlib.XRenderColor = undefined;
-        render_color.red = @intCast((color >> 16 & 0xff) * 257);
-        render_color.green = @intCast((color >> 8 & 0xff) * 257);
-        render_color.blue = @intCast((color & 0xff) * 257);
-        render_color.alpha = 0xffff;
+        var render_color: xlib.XRenderColor = .{
+            .red = @intCast((rgb >> 16 & 0xff) * 257),
+            .green = @intCast((rgb >> 8 & 0xff) * 257),
+            .blue = @intCast((rgb & 0xff) * 257),
+            .alpha = 0xffff,
+        };
+        if (xlib.XftColorAllocValue(display, self.visual, self.colormap, &render_color, &xft_color) == 0) {
+            return null;
+        }
 
-        const visual = xlib.XDefaultVisual(display, 0);
-        const colormap = xlib.XDefaultColormap(display, 0);
+        if (self.color_cache_len < self.color_cache.len) {
+            self.color_cache[self.color_cache_len] = .{ .rgb = rgb, .xft = xft_color };
+            self.color_cache_len += 1;
+            return .{ .xft = xft_color, .cached = true };
+        }
+        return .{ .xft = xft_color, .cached = false };
+    }
 
-        _ = xlib.XftColorAllocValue(display, visual, colormap, &render_color, &xft_color);
-        xlib.XftDrawStringUtf8(self.xft_draw, &xft_color, self.font, x, y, text.ptr, @intCast(text.len));
-        xlib.XftColorFree(display, visual, colormap, &xft_color);
+    fn drawText(self: *Bar, display: *xlib.Display, x: i32, y: i32, text: []const u8, color: u32) void {
+        if (self.xft_draw == null or text.len == 0) return;
+
+        var entry = self.lookupOrAllocColor(display, color) orelse return;
+        xlib.XftDrawStringUtf8(self.xft_draw, &entry.xft, self.font, x, y, text.ptr, @intCast(text.len));
+        if (!entry.cached) {
+            xlib.XftColorFree(display, self.visual, self.colormap, &entry.xft);
+        }
     }
 
     fn textWidth(self: *Bar, display: *xlib.Display, text: []const u8) i32 {
-        if (self.font == null) return 0;
+        if (text.len == 0) return 0;
 
         var extents: xlib.XGlyphInfo = undefined;
         xlib.XftTextExtentsUtf8(display, self.font, text.ptr, @intCast(text.len), &extents);
@@ -418,15 +472,6 @@ pub fn windowToBar(bars: ?*Bar, win: xlib.Window) ?*Bar {
         current = bar.next;
     }
     return null;
-}
-
-fn hasClientsOnTag(monitor: *Monitor, tag_mask: u32) bool {
-    var current = monitor.clients;
-    while (current) |client| {
-        if ((client.tags & tag_mask) != 0) return true;
-        current = client.next;
-    }
-    return false;
 }
 
 pub fn getSystray(bars: ?*Bar) ?*Systray {

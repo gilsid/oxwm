@@ -207,7 +207,7 @@ fn handleExpose(event: *xlib.XExposeEvent, wm: *WindowManager) void {
     if (event.count != 0) return;
     if (bar_mod.windowToBar(wm.bars, event.window)) |bar| {
         bar.invalidate();
-        bar.draw(wm.display.handle, wm.config);
+        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
     }
 }
 
@@ -251,11 +251,11 @@ fn handleButtonPress(event: *xlib.XButtonEvent, wm: *WindowManager) void {
     }
 
     if (bar_mod.windowToBar(wm.bars, event.window)) |bar| {
-        const clicked_tag = bar.handleClick(wm.display.handle, event.x, wm.config);
+        const clicked_tag = bar.handleClick(event.x, wm.config);
         if (clicked_tag) |tag_index| {
             const tag_mask: u32 = @as(u32, 1) << @intCast(tag_index);
             core.view(tag_mask, wm);
-        } else if (bar.handleBlockClick(event.x)) |click_action| {
+        } else if (bar.handleBlockClick(event.x, wm.blocks.items)) |click_action| {
             wm.next_spawn_floating = click_action.floating;
             wm.next_spawn_bypass_rules = click_action.bypass_rules;
             actions.spawnCommand(wm, click_action.command);

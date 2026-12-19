@@ -893,7 +893,7 @@ pub fn executeAction(action: config_mod.Action, int_arg: i32, str_arg: ?[]const 
         .reload_config => wm.reloadConfig(reloadLoadConfig),
         .restart => wm.reloadConfig(reloadLoadConfig),
         .show_keybinds => {
-            if (wm.overlay) |overlay| {
+            if (wm.ensureOverlay()) |overlay| {
                 const mon = wm.selected_monitor orelse wm.monitors;
                 if (mon) |m| {
                     overlay.toggle(m.mon_x, m.mon_y, m.mon_w, m.mon_h, &wm.config);

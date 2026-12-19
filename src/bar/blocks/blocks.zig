@@ -10,13 +10,13 @@ pub const CpuTemp = @import("cpu_temp.zig").CpuTemp;
 
 pub const Block = struct {
     data: Data,
-    last_update: i64,
-    cached_content: [256]u8,
-    cached_len: usize,
+    last_update_ms: i64 = 0,
+    has_updated: bool = false,
+    cached_content: [256]u8 = undefined,
+    cached_len: usize = 0,
+    cached_width: i32 = -1,
     underline: bool,
     click: ?config_mod.ClickAction = null,
-    x_start: i32 = 0,
-    x_end: i32 = 0,
 
     pub const Data = union(enum) {
         static: Static,
@@ -30,22 +30,17 @@ pub const Block = struct {
     pub fn initStatic(text: []const u8, col: c_ulong, ul: bool) Block {
         var block = Block{
             .data = .{ .static = Static.init(text, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
-        @memcpy(block.cached_content[0..text.len], text);
-        block.cached_len = text.len;
+        const copy_len = @min(text.len, block.cached_content.len);
+        @memcpy(block.cached_content[0..copy_len], text[0..copy_len]);
+        block.cached_len = copy_len;
         return block;
     }
 
     pub fn initDatetime(format: []const u8, datetime_format: []const u8, interval_secs: u64, col: c_ulong, ul: bool) Block {
         return .{
             .data = .{ .datetime = DateTime.init(format, datetime_format, interval_secs, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
     }
@@ -53,9 +48,6 @@ pub const Block = struct {
     pub fn initRam(format: []const u8, interval_secs: u64, col: c_ulong, ul: bool) Block {
         return .{
             .data = .{ .ram = Ram.init(format, interval_secs, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
     }
@@ -63,9 +55,6 @@ pub const Block = struct {
     pub fn initShell(format: []const u8, command: []const u8, interval_secs: u64, col: c_ulong, ul: bool) Block {
         return .{
             .data = .{ .shell = Shell.init(format, command, interval_secs, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
     }
@@ -81,9 +70,6 @@ pub const Block = struct {
     ) Block {
         return .{
             .data = .{ .battery = Battery.init(format_charging, format_discharging, format_full, battery_name, interval_secs, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
     }
@@ -97,47 +83,104 @@ pub const Block = struct {
     ) Block {
         return .{
             .data = .{ .cpu_temp = CpuTemp.init(format, thermal_zone, interval_secs, col) },
-            .last_update = 0,
-            .cached_content = undefined,
-            .cached_len = 0,
             .underline = ul,
         };
     }
 
-    pub fn update(self: *Block, io: std.Io, gpa: std.mem.Allocator) bool {
-        const interval_secs = self.interval();
-        if (interval_secs == 0) return false;
-
-        // .awake (monotonic) for interval bookkeeping, not .real (wall-clock) — std.Io rework gives us a clock enum now, and a wall-clock backstep would stretch intervals.
-        const now = std.Io.Timestamp.now(io, .awake).toSeconds();
-        // last_update == 0 is the never-ran sentinel; force the first refresh since `now - 0` is just uptime under .awake and can be smaller than the interval.
-        if (self.last_update != 0 and now - self.last_update < @as(i64, @intCast(interval_secs))) {
+    pub fn applyNewContent(self: *Block, new_content: []const u8) bool {
+        const clamped_len = @min(new_content.len, self.cached_content.len);
+        const clamped = new_content[0..clamped_len];
+        if (std.mem.eql(u8, self.cached_content[0..self.cached_len], clamped)) {
             return false;
         }
-
-        self.last_update = now;
-
-        const result = switch (self.data) {
-            .static => |*s| s.content(&self.cached_content),
-            .datetime => |*d| d.content(&self.cached_content),
-            .ram => |*r| r.content(io, &self.cached_content),
-            .shell => |*s| s.content(io, gpa, &self.cached_content),
-            .battery => |*b| b.content(io, &self.cached_content),
-            .cpu_temp => |*c| c.content(io, &self.cached_content),
-        };
-
-        self.cached_len = result.len;
+        @memcpy(self.cached_content[0..clamped_len], clamped);
+        self.cached_len = clamped_len;
+        self.cached_width = -1;
         return true;
     }
 
-    pub fn interval(self: *Block) u64 {
+    pub fn update(self: *Block, io: std.Io, now_ms: i64, extra_close_fds: []const std.posix.fd_t) bool {
+        const interval_secs = self.interval();
+        if (interval_secs == 0) return false;
+
+        const interval_ms: i64 = @intCast(@min(interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
+        if (self.has_updated and (now_ms - self.last_update_ms) < interval_ms) {
+            return false;
+        }
+
+        self.last_update_ms = now_ms;
+        self.has_updated = true;
+
+        var new_buf: [256]u8 = undefined;
+        const result = switch (self.data) {
+            .static => |*s| s.content(&new_buf),
+            .datetime => |*d| d.content(&new_buf),
+            .ram => |*r| r.content(io, &new_buf),
+            .shell => |*s| {
+                _ = s.startAsync(extra_close_fds);
+                return false;
+            },
+            .battery => |*b| b.content(io, &new_buf),
+            .cpu_temp => |*c| c.content(io, &new_buf),
+        };
+
+        return self.applyNewContent(result);
+    }
+
+    pub fn pollShell(self: *Block) bool {
         return switch (self.data) {
-            .static => |*s| s.interval(),
-            .datetime => |*d| d.interval(),
-            .ram => |*r| r.interval(),
-            .shell => |*s| s.interval(),
-            .battery => |*b| b.interval(),
-            .cpu_temp => |*c| c.interval(),
+            .shell => |*s| {
+                var new_buf: [256]u8 = undefined;
+                if (s.pollRead(&new_buf)) |result| {
+                    return self.applyNewContent(result);
+                }
+                return false;
+            },
+            else => false,
+        };
+    }
+
+    pub fn shellFd(self: *const Block) ?std.posix.fd_t {
+        return switch (self.data) {
+            .shell => |s| if (s.pipe_fd >= 0) s.pipe_fd else null,
+            else => null,
+        };
+    }
+
+    pub fn reapShell(self: *Block) void {
+        switch (self.data) {
+            .shell => |*s| s.reapChild(),
+            else => {},
+        }
+    }
+
+    pub fn nextUpdateMs(self: *const Block, now_ms: i64) ?i64 {
+        const interval_secs = self.interval();
+        if (interval_secs == 0) return null;
+        if (!self.has_updated) return now_ms;
+        const interval_ms: i64 = @intCast(@min(interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
+        return self.last_update_ms +| interval_ms;
+    }
+
+    pub fn invalidateWidth(self: *Block) void {
+        self.cached_width = -1;
+    }
+
+    pub fn deinit(self: *Block, pending_reap: *std.ArrayListUnmanaged(std.posix.pid_t), allocator: std.mem.Allocator) void {
+        switch (self.data) {
+            .shell => |*s| s.deinit(pending_reap, allocator),
+            else => {},
+        }
+    }
+
+    pub fn interval(self: *const Block) u64 {
+        return switch (self.data) {
+            .static => 0,
+            .datetime => |d| d.interval_secs,
+            .ram => |r| r.interval_secs,
+            .shell => |s| s.interval_secs,
+            .battery => |b| b.interval_secs,
+            .cpu_temp => |c| c.interval_secs,
         };
     }
 
@@ -156,3 +199,29 @@ pub const Block = struct {
         return self.cached_content[0..self.cached_len];
     }
 };
+
+test "Block.applyNewContent suppresses unchanged updates and invalidates width on change" {
+    const testing = std.testing;
+    var block = Block.initStatic("12:00", 0xffffff, false);
+    block.cached_width = 42;
+
+    try testing.expect(!block.applyNewContent("12:00"));
+    try testing.expectEqual(@as(i32, 42), block.cached_width);
+
+    try testing.expect(block.applyNewContent("12:01"));
+    try testing.expectEqualStrings("12:01", block.getContent());
+    try testing.expectEqual(@as(i32, -1), block.cached_width);
+}
+
+test "Block.nextUpdateMs returns null for static and schedules periodic blocks" {
+    const testing = std.testing;
+    const static_block = Block.initStatic(" | ", 0xffffff, false);
+    try testing.expectEqual(@as(?i64, null), static_block.nextUpdateMs(1000));
+
+    var dt_block = Block.initDatetime("{}", "%H:%M", 5, 0xffffff, false);
+    try testing.expectEqual(@as(?i64, 1000), dt_block.nextUpdateMs(1000));
+
+    dt_block.has_updated = true;
+    dt_block.last_update_ms = 1000;
+    try testing.expectEqual(@as(?i64, 6000), dt_block.nextUpdateMs(2500));
+}

@@ -20,6 +20,8 @@ pub const KeybindOverlay = struct {
     xft_draw: ?*xlib.XftDraw = null,
     font: ?*xlib.XftFont = null,
     font_height: i32 = 0,
+    fg_xft_color: xlib.XftColor = undefined,
+    fg_color_allocated: bool = false,
     width: i32 = 0,
     height: i32 = 0,
     visible: bool = false,
@@ -32,22 +34,10 @@ pub const KeybindOverlay = struct {
     descs: [max_lines][]const u8 = undefined,
     line_count: usize = 0,
 
-    pub fn init(display: *xlib.Display, screen: c_int, root: xlib.Window, font_name: []const u8, allocator: std.mem.Allocator) ?*KeybindOverlay {
+    pub fn init(display: *xlib.Display, screen: c_int, root: xlib.Window, font: *xlib.XftFont, allocator: std.mem.Allocator) ?*KeybindOverlay {
         const overlay = allocator.create(KeybindOverlay) catch return null;
 
-        const font_name_z = allocator.dupeSentinel(u8, font_name, 0) catch {
-            allocator.destroy(overlay);
-            return null;
-        };
-        defer allocator.free(font_name_z);
-
-        const font = xlib.XftFontOpenName(display, screen, font_name_z);
-        if (font == null) {
-            allocator.destroy(overlay);
-            return null;
-        }
-
-        const font_height = font.*.ascent + font.*.descent;
+        const font_height = font.ascent + font.descent;
 
         overlay.* = .{
             .display = display,
@@ -63,14 +53,17 @@ pub const KeybindOverlay = struct {
     pub fn deinit(self: *KeybindOverlay, allocator: std.mem.Allocator) void {
         if (self.display) |display| {
             self.destroyWindow(display);
-            if (self.font) |font| {
-                xlib.XftFontClose(display, font);
-            }
         }
         allocator.destroy(self);
     }
 
     fn destroyWindow(self: *KeybindOverlay, display: *xlib.Display) void {
+        if (self.fg_color_allocated) {
+            const visual = xlib.XDefaultVisual(display, self.screen);
+            const colormap = xlib.XDefaultColormap(display, self.screen);
+            xlib.XftColorFree(display, visual, colormap, &self.fg_xft_color);
+            self.fg_color_allocated = false;
+        }
         if (self.xft_draw) |xft_draw| {
             xlib.XftDrawDestroy(xft_draw);
             self.xft_draw = null;
@@ -155,6 +148,14 @@ pub const KeybindOverlay = struct {
         self.gc = xlib.XCreateGC(display, self.pixmap, 0, null);
         self.xft_draw = xlib.XftDrawCreate(display, self.pixmap, visual, colormap);
 
+        var render_color: xlib.XRenderColor = .{
+            .red = @intCast((fg_color >> 16 & 0xff) * 257),
+            .green = @intCast((fg_color >> 8 & 0xff) * 257),
+            .blue = @intCast((fg_color & 0xff) * 257),
+            .alpha = 0xffff,
+        };
+        self.fg_color_allocated = xlib.XftColorAllocValue(display, visual, colormap, &render_color, &self.fg_xft_color) != 0;
+
         _ = xlib.XMapWindow(display, self.window);
         _ = xlib.XRaiseWindow(display, self.window);
 
@@ -162,7 +163,7 @@ pub const KeybindOverlay = struct {
 
         _ = xlib.XGrabKeyboard(display, self.window, xlib.True, xlib.GrabModeAsync, xlib.GrabModeAsync, xlib.CurrentTime);
 
-        _ = xlib.XSync(display, xlib.False);
+        _ = xlib.XFlush(display);
 
         self.visible = true;
     }
@@ -196,7 +197,7 @@ pub const KeybindOverlay = struct {
 
         const title_x = @divTrunc(self.width - self.textWidth(display, title), 2);
         const title_y = padding + self.font.?.*.ascent;
-        self.drawText(display, title_x, title_y, title, fg_color);
+        self.drawText(title_x, title_y, title);
 
         const line_height = self.font_height + line_spacing;
         var y = padding + self.font_height + 20 + self.font.?.*.ascent;
@@ -205,10 +206,10 @@ pub const KeybindOverlay = struct {
             const key_slice = self.key_bufs[i][0..self.key_lens[i]];
             const key_w = self.textWidth(display, key_slice);
             self.fillRect(display, padding - 4, y - self.font.?.*.ascent - 2, key_w + 8, self.font_height + 4, key_bg_color);
-            self.drawText(display, padding, y, key_slice, fg_color);
+            self.drawText(padding, y, key_slice);
 
             const desc_x = padding + max_key_width + key_action_spacing;
-            self.drawText(display, desc_x, y, self.descs[i], fg_color);
+            self.drawText(desc_x, y, self.descs[i]);
 
             y += line_height;
         }
@@ -222,23 +223,11 @@ pub const KeybindOverlay = struct {
         _ = xlib.XFillRectangle(display, self.pixmap, self.gc, x, y, @intCast(w), @intCast(h));
     }
 
-    fn drawText(self: *KeybindOverlay, display: *xlib.Display, x: i32, y: i32, text: []const u8, color: c_ulong) void {
-        if (self.xft_draw == null or self.font == null) return;
+    fn drawText(self: *KeybindOverlay, x: i32, y: i32, text: []const u8) void {
+        if (self.xft_draw == null or self.font == null or !self.fg_color_allocated) return;
         if (text.len == 0) return;
 
-        var xft_color: xlib.XftColor = undefined;
-        var render_color: xlib.XRenderColor = undefined;
-        render_color.red = @intCast((color >> 16 & 0xff) * 257);
-        render_color.green = @intCast((color >> 8 & 0xff) * 257);
-        render_color.blue = @intCast((color & 0xff) * 257);
-        render_color.alpha = 0xffff;
-
-        const visual = xlib.XDefaultVisual(display, self.screen);
-        const colormap = xlib.XDefaultColormap(display, self.screen);
-
-        _ = xlib.XftColorAllocValue(display, visual, colormap, &render_color, &xft_color);
-        xlib.XftDrawStringUtf8(self.xft_draw, &xft_color, self.font, x, y, text.ptr, @intCast(text.len));
-        xlib.XftColorFree(display, visual, colormap, &xft_color);
+        xlib.XftDrawStringUtf8(self.xft_draw, &self.fg_xft_color, self.font, x, y, text.ptr, @intCast(text.len));
     }
 
     fn textWidth(self: *KeybindOverlay, display: *xlib.Display, text: []const u8) i32 {
