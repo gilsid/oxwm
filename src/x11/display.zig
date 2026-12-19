@@ -15,6 +15,10 @@ pub const Display = struct {
 
     pub fn open() DisplayError!Display {
         const handle = xlib.XOpenDisplay(null) orelse return DisplayError.CannotOpenDisplay;
+        const fd = xlib.XConnectionNumber(handle);
+        if (fd >= 0) {
+            _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+        }
         const screen = xlib.XDefaultScreen(handle);
         const root = xlib.XRootWindow(handle, screen);
 
@@ -29,14 +33,22 @@ pub const Display = struct {
         _ = xlib.XCloseDisplay(self.handle);
     }
 
+    pub fn setRootEventMask(self: *Display, watch_motion: bool) void {
+        var mask: c_long = xlib.SubstructureRedirectMask |
+            xlib.SubstructureNotifyMask |
+            xlib.StructureNotifyMask |
+            xlib.ButtonPressMask |
+            xlib.EnterWindowMask;
+        if (watch_motion) {
+            mask |= xlib.PointerMotionMask;
+        }
+        _ = xlib.XSelectInput(self.handle, self.root, mask);
+    }
+
     pub fn becomeWindowManager(self: *Display) DisplayError!void {
         wm_detected = false;
         _ = xlib.XSetErrorHandler(onWmDetected);
-        _ = xlib.XSelectInput(
-            self.handle,
-            self.root,
-            xlib.SubstructureRedirectMask | xlib.SubstructureNotifyMask | xlib.StructureNotifyMask | xlib.ButtonPressMask | xlib.PointerMotionMask | xlib.EnterWindowMask,
-        );
+        self.setRootEventMask(false);
         _ = xlib.XSync(self.handle, xlib.False);
 
         if (wm_detected) {

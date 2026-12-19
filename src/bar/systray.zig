@@ -32,6 +32,8 @@ pub const Systray = struct {
     screen: c_int,
     icon_size: i32,
     bar_height: i32,
+    last_x: i32,
+    last_y: i32,
 
     net_system_tray_opcode: xlib.Atom,
     net_system_tray_orientation: xlib.Atom,
@@ -57,6 +59,8 @@ pub const Systray = struct {
         self.screen = screen;
         self.bar_height = bar_height;
         self.icon_size = bar_height - 8;
+        self.last_x = std.math.minInt(i32);
+        self.last_y = std.math.minInt(i32);
         self.icons = .empty;
 
         self.net_system_tray_opcode = xlib.XInternAtom(display, "_NET_SYSTEM_TRAY_OPCODE", xlib.False);
@@ -419,7 +423,7 @@ pub const Systray = struct {
 
         const total_width: u32 = if (x > 0) @intCast(x) else 1;
         _ = xlib.c.XResizeWindow(self.display, self.window, total_width, @intCast(self.bar_height - 2));
-        _ = xlib.XSync(self.display, xlib.False);
+        _ = xlib.XFlush(self.display);
     }
 
     pub fn width(self: *const Systray) i32 {
@@ -434,6 +438,9 @@ pub const Systray = struct {
     }
 
     pub fn updatePosition(self: *Systray, x: i32, y: i32) void {
+        if (x == self.last_x and y == self.last_y) return;
+        self.last_x = x;
+        self.last_y = y;
         _ = xlib.XMoveWindow(self.display, self.window, x, y);
     }
 
@@ -517,6 +524,6 @@ pub const Systray = struct {
             xlib.c.ButtonPressMask | xlib.c.ButtonReleaseMask,
             @ptrCast(&event),
         );
-        _ = xlib.XSync(self.display, xlib.False);
+        _ = xlib.XFlush(self.display);
     }
 };

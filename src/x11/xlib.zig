@@ -25,6 +25,9 @@ pub const XDisplayHeight = c.XDisplayHeight;
 pub const XNextEvent = c.XNextEvent;
 pub const XPending = c.XPending;
 pub const XSync = c.XSync;
+pub const XFlush = c.XFlush;
+pub const XCheckTypedEvent = c.XCheckTypedEvent;
+pub const XCheckMaskEvent = c.XCheckMaskEvent;
 pub const XSelectInput = c.XSelectInput;
 pub const XSetErrorHandler = c.XSetErrorHandler;
 pub const XGrabKey = c.XGrabKey;
@@ -228,6 +231,7 @@ pub const PAspect = c.PAspect;
 pub const PSize = c.PSize;
 
 pub const XA_WM_NAME = c.XA_WM_NAME;
+pub const XA_WM_CLASS = c.XA_WM_CLASS;
 pub const XA_WINDOW = c.XA_WINDOW;
 pub const XA_STRING = c.XA_STRING;
 pub const PropModeAppend = c.PropModeAppend;
