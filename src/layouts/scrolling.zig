@@ -61,8 +61,7 @@ pub fn windowWidth(monitor: *Monitor, client: *Client, geo: Geometry) i32 {
     return @max(1, @min(width, geo.available_w));
 }
 
-pub fn contentWidth(monitor: *Monitor) i32 {
-    const geo = geometry(monitor);
+pub fn contentWidthWithGeo(monitor: *Monitor, geo: Geometry) i32 {
     var offset: i32 = 0;
     var current = client_mod.nextTiled(monitor.clients);
     while (current) |client| : (current = client_mod.nextTiled(client.next)) {
@@ -71,14 +70,22 @@ pub fn contentWidth(monitor: *Monitor) i32 {
     return @max(0, offset - geo.inner);
 }
 
+pub fn contentWidth(monitor: *Monitor) i32 {
+    return contentWidthWithGeo(monitor, geometry(monitor));
+}
+
+pub fn maxScrollWithGeo(monitor: *Monitor, geo: Geometry) i32 {
+    return @max(0, contentWidthWithGeo(monitor, geo) - geo.available_w);
+}
+
 pub fn maxScroll(monitor: *Monitor) i32 {
     const geo = geometry(monitor);
-    return @max(0, contentWidth(monitor) - geo.available_w);
+    return maxScrollWithGeo(monitor, geo);
 }
 
 pub fn snapFor(monitor: *Monitor, target: *Client) ?Snap {
     const geo = geometry(monitor);
-    const max = maxScroll(monitor);
+    const max = maxScrollWithGeo(monitor, geo);
     var offset: i32 = 0;
     var current = client_mod.nextTiled(monitor.clients);
     while (current) |client| : (current = client_mod.nextTiled(client.next)) {
@@ -91,7 +98,7 @@ pub fn snapFor(monitor: *Monitor, target: *Client) ?Snap {
 
 pub fn offsetToReveal(monitor: *Monitor, offset: i32, target: *Client) i32 {
     const geo = geometry(monitor);
-    const max = maxScroll(monitor);
+    const max = maxScrollWithGeo(monitor, geo);
     var left: i32 = 0;
     var current = client_mod.nextTiled(monitor.clients);
     while (current) |client| : (current = client_mod.nextTiled(client.next)) {
@@ -112,7 +119,7 @@ pub fn offsetToReveal(monitor: *Monitor, offset: i32, target: *Client) i32 {
 
 pub fn nearestSnap(monitor: *Monitor, position: f64) ?Snap {
     const geo = geometry(monitor);
-    const max = maxScroll(monitor);
+    const max = maxScrollWithGeo(monitor, geo);
     var best: ?Snap = null;
     var best_dist: f64 = std.math.inf(f64);
     var offset: i32 = 0;

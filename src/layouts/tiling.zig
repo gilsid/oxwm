@@ -62,7 +62,7 @@ pub fn tile(monitor: *Monitor) void {
     var stack_facts: f32 = 0;
     var master_rest: i32 = 0;
     var stack_rest: i32 = 0;
-    getFacts(monitor, master_height, stack_height, &master_facts, &stack_facts, &master_rest, &stack_rest);
+    getFacts(monitor, client_count, master_height, stack_height, &master_facts, &stack_facts, &master_rest, &stack_rest);
 
     var index: u32 = 0;
     var current = client_mod.nextTiled(monitor.clients);
@@ -101,13 +101,7 @@ fn getGaps(monitor: *Monitor, gap_outer_h: *i32, gap_outer_v: *i32, gap_inner_h:
     client_count.* = count;
 }
 
-fn getFacts(monitor: *Monitor, master_size: i32, stack_size: i32, master_factor: *f32, stack_factor: *f32, master_rest: *i32, stack_rest: *i32) void {
-    var count: u32 = 0;
-    var current = client_mod.nextTiled(monitor.clients);
-    while (current) |client| : (current = client_mod.nextTiled(client.next)) {
-        count += 1;
-    }
-
+fn getFacts(monitor: *Monitor, count: u32, master_size: i32, stack_size: i32, master_factor: *f32, stack_factor: *f32, master_rest: *i32, stack_rest: *i32) void {
     const nmaster_count: u32 = @intCast(@max(0, monitor.nmaster));
     const master_facts: f32 = @floatFromInt(@min(count, nmaster_count));
     const stack_facts: f32 = @floatFromInt(if (count > nmaster_count) count - nmaster_count else 0);
