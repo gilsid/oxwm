@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const font_mod = @import("../x11/font.zig");
 
 pub const enabled = build_options.gestures;
 
@@ -27,6 +28,7 @@ pub const GestureError = error{
     UdevFailed,
     ContextFailed,
     SeatFailed,
+    NoTouchpad,
 };
 
 pub const Gestures = if (enabled) LibinputGestures else StubGestures;
@@ -80,37 +82,99 @@ var interface = if (enabled) c.struct_libinput_interface{
 } else {};
 
 const LibinputGestures = struct {
-    udev: *c.struct_udev,
     li: *c.struct_libinput,
     fd: c_int,
+    suspended: bool = false,
 
+    /// Enumerates only gesture-capable touchpad devices via a short-lived udev
+    /// scan and attaches them to a path-based libinput context so keyboards,
+    /// mice, and other seat0 devices are never opened or polled.
     pub fn init() GestureError!LibinputGestures {
         const udev = c.udev_new() orelse return GestureError.UdevFailed;
-        const li = c.libinput_udev_create_context(&interface, null, udev) orelse {
-            _ = c.udev_unref(udev);
+        defer _ = c.udev_unref(udev);
+
+        const li = c.libinput_path_create_context(&interface, null) orelse {
             return GestureError.ContextFailed;
         };
+        errdefer _ = c.libinput_unref(li);
+
         c.libinput_log_set_priority(li, c.LIBINPUT_LOG_PRIORITY_ERROR);
-        if (c.libinput_udev_assign_seat(li, "seat0") != 0) {
-            _ = c.libinput_unref(li);
-            _ = c.udev_unref(udev);
-            return GestureError.SeatFailed;
+
+        const enumerator = c.udev_enumerate_new(udev) orelse return GestureError.UdevFailed;
+        defer _ = c.udev_enumerate_unref(enumerator);
+
+        _ = c.udev_enumerate_add_match_subsystem(enumerator, "input");
+        _ = c.udev_enumerate_add_match_property(enumerator, "ID_INPUT_TOUCHPAD", "1");
+        _ = c.udev_enumerate_scan_devices(enumerator);
+
+        var added: usize = 0;
+        var entry = c.udev_enumerate_get_list_entry(enumerator);
+        while (entry != null) : (entry = c.udev_list_entry_get_next(entry)) {
+            const syspath = c.udev_list_entry_get_name(entry) orelse continue;
+            const dev = c.udev_device_new_from_syspath(udev, syspath) orelse continue;
+            defer _ = c.udev_device_unref(dev);
+
+            const devnode = c.udev_device_get_devnode(dev) orelse continue;
+            const node_slice = std.mem.span(devnode);
+            if (!std.mem.startsWith(u8, node_slice, "/dev/input/event")) continue;
+
+            if (c.libinput_path_add_device(li, devnode)) |ldev| {
+                if (c.libinput_device_has_capability(ldev, c.LIBINPUT_DEVICE_CAP_GESTURE) != 0) {
+                    added += 1;
+                } else {
+                    c.libinput_path_remove_device(ldev);
+                }
+            }
         }
+
+        if (added == 0) {
+            return GestureError.NoTouchpad;
+        }
+
+        // Drain initial DEVICE_ADDED events queued during path_add_device.
+        drainNonGestureEvents(li);
+        font_mod.trimHeap();
+
         return LibinputGestures{
-            .udev = udev,
             .li = li,
             .fd = c.libinput_get_fd(li),
+            .suspended = false,
         };
     }
 
     pub fn deinit(self: *LibinputGestures) void {
         _ = c.libinput_unref(self.li);
-        _ = c.udev_unref(self.udev);
+    }
+
+    pub fn pollFd(self: *const LibinputGestures) c_int {
+        return if (self.suspended) -1 else self.fd;
+    }
+
+    pub fn setSuspended(self: *LibinputGestures, want_suspended: bool) void {
+        if (want_suspended == self.suspended) return;
+        if (want_suspended) {
+            c.libinput_suspend(self.li);
+            drainNonGestureEvents(self.li);
+            self.suspended = true;
+        } else {
+            if (c.libinput_resume(self.li) == 0) {
+                drainNonGestureEvents(self.li);
+                self.suspended = false;
+            }
+        }
+    }
+
+    fn drainNonGestureEvents(li: *c.struct_libinput) void {
+        if (c.libinput_dispatch(li) != 0) return;
+        while (c.libinput_get_event(li)) |event| {
+            c.libinput_event_destroy(event);
+        }
     }
 
     /// Drains pending libinput events and calls `callback` for every swipe,
     /// coalescing consecutive update events with the same finger count.
     pub fn dispatch(self: *LibinputGestures, context: anytype, comptime callback: fn (@TypeOf(context), Event) void) void {
+        if (self.suspended) return;
         if (c.libinput_dispatch(self.li) != 0) return;
         var coalescer: UpdateCoalescer = .{};
         while (c.libinput_get_event(self.li)) |event| {
@@ -149,6 +213,7 @@ const LibinputGestures = struct {
 
 const StubGestures = struct {
     fd: c_int = -1,
+    suspended: bool = false,
 
     pub fn init() GestureError!StubGestures {
         return GestureError.Disabled;
@@ -156,6 +221,15 @@ const StubGestures = struct {
 
     pub fn deinit(self: *StubGestures) void {
         _ = self;
+    }
+
+    pub fn pollFd(self: *const StubGestures) c_int {
+        _ = self;
+        return -1;
+    }
+
+    pub fn setSuspended(self: *StubGestures, want_suspended: bool) void {
+        self.suspended = want_suspended;
     }
 
     pub fn dispatch(self: *StubGestures, context: anytype, comptime callback: fn (@TypeOf(context), Event) void) void {
