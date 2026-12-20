@@ -20,6 +20,13 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
     const client = client_mod.create(wm.allocator, win) orelse return;
     var trans: xlib.Window = 0;
 
+    const initial_geo: Geometry = .{
+        .x = window_attrs.x,
+        .y = window_attrs.y,
+        .width = window_attrs.width,
+        .height = window_attrs.height,
+    };
+
     client.x = window_attrs.x;
     client.y = window_attrs.y;
     client.width = window_attrs.width;
@@ -93,7 +100,7 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
         client.is_floating = trans != 0 or client.is_fixed;
         client.old_state = client.is_floating;
     }
-    if (client.is_floating) {
+    if (client.is_floating and !client.is_fullscreen) {
         positionFloating(client, monitor, wm.config.floating_position);
         _ = xlib.XRaiseWindow(wm.display.handle, client.window);
     }
@@ -120,7 +127,17 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
         scrollToWindow(client, true, wm);
     }
 
+    const pre_arrange_geo = Geometry.fromClient(client);
     arrange(monitor, wm);
+    if (needsInitialGeometrySync(
+        initial_geo,
+        pre_arrange_geo,
+        Geometry.fromClient(client),
+        client.is_hidden,
+        client.is_fullscreen,
+    )) {
+        tiling.resizeClient(client, client.x, client.y, client.width, client.height);
+    }
     wm.invalidateBarLeftForMonitor(monitor);
     _ = xlib.XMapWindow(wm.display.handle, win);
     focus(null, wm);
@@ -1005,6 +1022,37 @@ pub fn hasClientsOnTag(monitor: *monitor_mod.Monitor, tag_mask: u32) bool {
     return false;
 }
 
+pub const Geometry = struct {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+
+    pub fn fromClient(client: *const Client) Geometry {
+        return .{ .x = client.x, .y = client.y, .width = client.width, .height = client.height };
+    }
+
+    pub fn eql(a: Geometry, b: Geometry) bool {
+        return a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height;
+    }
+};
+
+/// Pure decision helper for `manage`: returns true when `manage` adjusted a
+/// visible window's cached geometry in memory (e.g. via monitor clamping or
+/// `positionFloating`) and `arrange` did not subsequently move/resize it,
+/// leaving the X11 server window at its original `window_attrs` coordinates.
+pub fn needsInitialGeometrySync(
+    initial: Geometry,
+    pre_arrange: Geometry,
+    post_arrange: Geometry,
+    is_hidden: bool,
+    is_fullscreen: bool,
+) bool {
+    if (is_hidden or is_fullscreen) return false;
+    if (initial.eql(pre_arrange)) return false;
+    return pre_arrange.eql(post_arrange);
+}
+
 pub const ViewDecision = enum { ignore, switch_new, toggle_back };
 
 /// Pure decision helper for `view`, kept side-effect free so it can be
@@ -1117,6 +1165,34 @@ pub fn viewSwitch(tag_mask: u32, wm: *WindowManager) void {
     arrange(monitor, wm);
     wm.invalidateBarLeftForMonitor(monitor);
     log.debug("view: tag_mask={d}\n", .{monitor.tagset[monitor.sel_tags]});
+}
+
+test "needsInitialGeometrySync syncs when manage clamped/repositioned and arrange skipped resize" {
+    const testing = std.testing;
+    // Tiled window (e.g. Nemo) whose saved size matches the tiled slot, clamped from y=0 to y=30.
+    const initial: Geometry = .{ .x = 0, .y = 0, .width = 1362, .height = 734 };
+    const clamped: Geometry = .{ .x = 0, .y = 30, .width = 1362, .height = 734 };
+    try testing.expect(needsInitialGeometrySync(initial, clamped, clamped, false, false));
+
+    // Floating window repositioned by positionFloating and unchanged by arrange.
+    const float_init: Geometry = .{ .x = 0, .y = 0, .width = 400, .height = 300 };
+    const float_pos: Geometry = .{ .x = 481, .y = 232, .width = 400, .height = 300 };
+    try testing.expect(needsInitialGeometrySync(float_init, float_pos, float_pos, false, false));
+}
+
+test "needsInitialGeometrySync skips when arrange already resized or no sync is needed" {
+    const testing = std.testing;
+    const initial: Geometry = .{ .x = 0, .y = 0, .width = 800, .height = 600 };
+    const clamped: Geometry = .{ .x = 0, .y = 30, .width = 800, .height = 600 };
+    const tiled: Geometry = .{ .x = 0, .y = 30, .width = 1362, .height = 734 };
+
+    // Arrange resized the client -> already configured on X11.
+    try testing.expect(!needsInitialGeometrySync(initial, clamped, tiled, false, false));
+    // Window already spawned at clamped coordinates -> X11 already matches.
+    try testing.expect(!needsInitialGeometrySync(clamped, clamped, clamped, false, false));
+    // Hidden (off-tag) or fullscreen clients are already positioned on X11.
+    try testing.expect(!needsInitialGeometrySync(initial, clamped, clamped, true, false));
+    try testing.expect(!needsInitialGeometrySync(initial, clamped, clamped, false, true));
 }
 
 test "resolveView ignores zero mask" {
