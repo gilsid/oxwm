@@ -29,31 +29,45 @@ pub const Atoms = struct {
         atoms: Atoms,
         check_window: xlib.Window,
     } {
-        const intern = struct {
-            fn call(dpy: *xlib.Display, name: [*:0]const u8) xlib.Atom {
-                return xlib.XInternAtom(dpy, name, xlib.False);
-            }
-        }.call;
+        var names = [_][*c]u8{
+            @constCast("WM_PROTOCOLS"),
+            @constCast("WM_DELETE_WINDOW"),
+            @constCast("WM_STATE"),
+            @constCast("WM_TAKE_FOCUS"),
+            @constCast("WM_CHANGE_STATE"),
+            @constCast("_NET_SUPPORTED"),
+            @constCast("_NET_WM_NAME"),
+            @constCast("_NET_WM_STATE"),
+            @constCast("_NET_SUPPORTING_WM_CHECK"),
+            @constCast("_NET_WM_STATE_FULLSCREEN"),
+            @constCast("_NET_ACTIVE_WINDOW"),
+            @constCast("_NET_WM_WINDOW_TYPE"),
+            @constCast("_NET_WM_WINDOW_TYPE_DIALOG"),
+            @constCast("_NET_CLIENT_LIST"),
+            @constCast("UTF8_STRING"),
+        };
+        var interned: [names.len]xlib.Atom = @splat(0);
+        _ = xlib.XInternAtoms(display, &names, @intCast(names.len), xlib.False, &interned);
 
         const atoms = Atoms{
-            .wm_protocols = intern(display, "WM_PROTOCOLS"),
-            .wm_delete = intern(display, "WM_DELETE_WINDOW"),
-            .wm_state = intern(display, "WM_STATE"),
-            .wm_take_focus = intern(display, "WM_TAKE_FOCUS"),
-            .wm_change_state = intern(display, "WM_CHANGE_STATE"),
+            .wm_protocols = interned[0],
+            .wm_delete = interned[1],
+            .wm_state = interned[2],
+            .wm_take_focus = interned[3],
+            .wm_change_state = interned[4],
 
-            .net_supported = intern(display, "_NET_SUPPORTED"),
-            .net_wm_name = intern(display, "_NET_WM_NAME"),
-            .net_wm_state = intern(display, "_NET_WM_STATE"),
-            .net_wm_check = intern(display, "_NET_SUPPORTING_WM_CHECK"),
-            .net_wm_state_fullscreen = intern(display, "_NET_WM_STATE_FULLSCREEN"),
-            .net_active_window = intern(display, "_NET_ACTIVE_WINDOW"),
-            .net_wm_window_type = intern(display, "_NET_WM_WINDOW_TYPE"),
-            .net_wm_window_type_dialog = intern(display, "_NET_WM_WINDOW_TYPE_DIALOG"),
-            .net_client_list = intern(display, "_NET_CLIENT_LIST"),
+            .net_supported = interned[5],
+            .net_wm_name = interned[6],
+            .net_wm_state = interned[7],
+            .net_wm_check = interned[8],
+            .net_wm_state_fullscreen = interned[9],
+            .net_active_window = interned[10],
+            .net_wm_window_type = interned[11],
+            .net_wm_window_type_dialog = interned[12],
+            .net_client_list = interned[13],
         };
 
-        const utf8_string = intern(display, "UTF8_STRING");
+        const utf8_string = interned[14];
 
         // Create the EWMH check window.
         var check_win = xlib.XCreateSimpleWindow(display, root, 0, 0, 1, 1, 0, 0, 0);

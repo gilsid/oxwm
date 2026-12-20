@@ -100,6 +100,7 @@ pub const Mod5Mask = c.Mod5Mask;
 
 pub const XKillClient = c.XKillClient;
 pub const XInternAtom = c.XInternAtom;
+pub const XInternAtoms = c.XInternAtoms;
 pub const XChangeProperty = c.XChangeProperty;
 pub const XGetWindowProperty = c.XGetWindowProperty;
 pub const XSendEvent = c.XSendEvent;

@@ -80,6 +80,10 @@ pub const Display = struct {
         _ = xlib.XSync(self.handle, if (discard) xlib.True else xlib.False);
     }
 
+    pub fn flush(self: *Display) void {
+        _ = xlib.XFlush(self.handle);
+    }
+
     pub fn grabKey(
         self: *Display,
         keycode: c_int,

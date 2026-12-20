@@ -39,6 +39,7 @@ pub const Systray = struct {
     net_system_tray_orientation: xlib.Atom,
     net_system_tray_visual: xlib.Atom,
     manager_atom: xlib.Atom,
+    manager_msg_atom: xlib.Atom,
     xembed: xlib.Atom,
     xembed_info: xlib.Atom,
 
@@ -63,16 +64,32 @@ pub const Systray = struct {
         self.last_y = std.math.minInt(i32);
         self.icons = .empty;
 
-        self.net_system_tray_opcode = xlib.XInternAtom(display, "_NET_SYSTEM_TRAY_OPCODE", xlib.False);
-        self.net_system_tray_orientation = xlib.XInternAtom(display, "_NET_SYSTEM_TRAY_ORIENTATION", xlib.False);
-        self.net_system_tray_visual = xlib.XInternAtom(display, "_NET_SYSTEM_TRAY_VISUAL", xlib.False);
-        self.xembed = xlib.XInternAtom(display, "_XEMBED", xlib.False);
-        self.xembed_info = xlib.XInternAtom(display, "_XEMBED_INFO", xlib.False);
-
         var selection_name: [32]u8 = undefined;
-        const name_len = std.fmt.bufPrint(&selection_name, "_NET_SYSTEM_TRAY_S{d}", .{screen}) catch return null;
+        const name_len = std.fmt.bufPrint(&selection_name, "_NET_SYSTEM_TRAY_S{d}", .{screen}) catch {
+            allocator.destroy(self);
+            return null;
+        };
         selection_name[name_len.len] = 0;
-        self.manager_atom = xlib.XInternAtom(display, @ptrCast(&selection_name), xlib.False);
+
+        var atom_names = [_][*c]u8{
+            @constCast("_NET_SYSTEM_TRAY_OPCODE"),
+            @constCast("_NET_SYSTEM_TRAY_ORIENTATION"),
+            @constCast("_NET_SYSTEM_TRAY_VISUAL"),
+            @constCast("_XEMBED"),
+            @constCast("_XEMBED_INFO"),
+            @ptrCast(&selection_name),
+            @constCast("MANAGER"),
+        };
+        var interned: [atom_names.len]xlib.Atom = @splat(0);
+        _ = xlib.XInternAtoms(display, &atom_names, @intCast(atom_names.len), xlib.False, &interned);
+
+        self.net_system_tray_opcode = interned[0];
+        self.net_system_tray_orientation = interned[1];
+        self.net_system_tray_visual = interned[2];
+        self.xembed = interned[3];
+        self.xembed_info = interned[4];
+        self.manager_atom = interned[5];
+        self.manager_msg_atom = interned[6];
 
         const current_owner = xlib.c.XGetSelectionOwner(display, self.manager_atom);
         if (current_owner != xlib.None) {
@@ -144,7 +161,7 @@ pub const Systray = struct {
         var ev: xlib.c.XClientMessageEvent = undefined;
         ev.type = xlib.ClientMessage;
         ev.window = root;
-        ev.message_type = xlib.XInternAtom(self.display, "MANAGER", xlib.False);
+        ev.message_type = self.manager_msg_atom;
         ev.format = 32;
         ev.data.l[0] = xlib.CurrentTime;
         ev.data.l[1] = @intCast(self.manager_atom);
