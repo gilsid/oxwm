@@ -11,6 +11,7 @@ pub const CpuTemp = @import("cpu_temp.zig").CpuTemp;
 pub const Block = struct {
     data: Data,
     last_update_ms: i64 = 0,
+    next_due_ms: i64 = 0,
     has_updated: bool = false,
     cached_content: [256]u8 = undefined,
     cached_len: usize = 0,
@@ -99,12 +100,21 @@ pub const Block = struct {
         return true;
     }
 
-    pub fn update(self: *Block, io: std.Io, now_ms: i64, extra_close_fds: []const std.posix.fd_t) bool {
+    fn computeNextIntervalMs(self: *const Block) i64 {
+        return switch (self.data) {
+            .datetime => |*d| d.nextIntervalMs(),
+            else => blk: {
+                const interval_secs = self.interval();
+                break :blk @intCast(@min(interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
+            },
+        };
+    }
+
+    pub fn update(self: *Block, io: std.Io, now_ms: i64) bool {
         const interval_secs = self.interval();
         if (interval_secs == 0) return false;
 
-        const interval_ms: i64 = @intCast(@min(interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
-        if (self.has_updated and (now_ms - self.last_update_ms) < interval_ms) {
+        if (self.has_updated and now_ms < self.next_due_ms) {
             return false;
         }
 
@@ -112,19 +122,20 @@ pub const Block = struct {
         self.has_updated = true;
 
         var new_buf: [256]u8 = undefined;
-        const result = switch (self.data) {
-            .static => |*s| s.content(&new_buf),
-            .datetime => |*d| d.content(&new_buf),
-            .ram => |*r| r.content(io, &new_buf),
-            .shell => |*s| {
-                _ = s.startAsync(extra_close_fds);
-                return false;
+        const changed = switch (self.data) {
+            .static => |*s| self.applyNewContent(s.content(&new_buf)),
+            .datetime => |*d| self.applyNewContent(d.content(&new_buf)),
+            .ram => |*r| self.applyNewContent(r.content(io, &new_buf)),
+            .shell => |*s| blk: {
+                _ = s.startAsync();
+                break :blk false;
             },
-            .battery => |*b| b.content(io, &new_buf),
-            .cpu_temp => |*c| c.content(io, &new_buf),
+            .battery => |*b| self.applyNewContent(b.content(io, &new_buf)),
+            .cpu_temp => |*c| self.applyNewContent(c.content(io, &new_buf)),
         };
 
-        return self.applyNewContent(result);
+        self.next_due_ms = now_ms +| self.computeNextIntervalMs();
+        return changed;
     }
 
     pub fn pollShell(self: *Block) bool {
@@ -147,9 +158,9 @@ pub const Block = struct {
         };
     }
 
-    pub fn reapShell(self: *Block) void {
+    pub fn onChildReaped(self: *Block, pid: std.posix.pid_t) void {
         switch (self.data) {
-            .shell => |*s| s.reapChild(),
+            .shell => |*s| s.onReaped(pid),
             else => {},
         }
     }
@@ -158,17 +169,18 @@ pub const Block = struct {
         const interval_secs = self.interval();
         if (interval_secs == 0) return null;
         if (!self.has_updated) return now_ms;
-        const interval_ms: i64 = @intCast(@min(interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
-        return self.last_update_ms +| interval_ms;
+        return self.next_due_ms;
     }
 
     pub fn invalidateWidth(self: *Block) void {
         self.cached_width = -1;
     }
 
-    pub fn deinit(self: *Block, pending_reap: *std.ArrayListUnmanaged(std.posix.pid_t), allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Block) void {
         switch (self.data) {
-            .shell => |*s| s.deinit(pending_reap, allocator),
+            .shell => |*s| s.deinit(),
+            .ram => |*r| r.deinit(),
+            .cpu_temp => |*c| c.deinit(),
             else => {},
         }
     }
@@ -218,10 +230,10 @@ test "Block.nextUpdateMs returns null for static and schedules periodic blocks" 
     const static_block = Block.initStatic(" | ", 0xffffff, false);
     try testing.expectEqual(@as(?i64, null), static_block.nextUpdateMs(1000));
 
-    var dt_block = Block.initDatetime("{}", "%H:%M", 5, 0xffffff, false);
+    var dt_block = Block.initDatetime("{}", "%H:%M:%S", 5, 0xffffff, false);
     try testing.expectEqual(@as(?i64, 1000), dt_block.nextUpdateMs(1000));
 
     dt_block.has_updated = true;
-    dt_block.last_update_ms = 1000;
+    dt_block.next_due_ms = 6000;
     try testing.expectEqual(@as(?i64, 6000), dt_block.nextUpdateMs(2500));
 }

@@ -2,8 +2,10 @@ const std = @import("std");
 const mem = std.mem;
 
 const display_mod = @import("../x11/display.zig");
+const font_mod = @import("../x11/font.zig");
 const xlib = @import("../x11/xlib.zig");
 const atoms_mod = @import("../x11/atoms.zig");
+const spawn_mod = @import("../spawn.zig");
 const chord_mod = @import("../keyboard/chord.zig");
 const monitor_mod = @import("../monitor.zig");
 const client_mod = @import("../client.zig");
@@ -94,6 +96,12 @@ pub const Cursors = struct {
             .move = xlib.XCreateFontCursor(display.handle, xlib.XC_fleur),
         };
     }
+
+    pub fn deinit(self: Cursors, display: *xlib.Display) void {
+        _ = xlib.XFreeCursor(display, self.normal);
+        _ = xlib.XFreeCursor(display, self.resize);
+        _ = xlib.XFreeCursor(display, self.move);
+    }
 };
 
 pub const WindowManager = struct {
@@ -129,7 +137,6 @@ pub const WindowManager = struct {
     font: ?*xlib.XftFont,
     /// Shared status bar blocks updated once per interval across all monitors.
     blocks: std.ArrayList(blocks_mod.Block),
-    pending_reap: std.ArrayListUnmanaged(std.posix.pid_t),
     next_block_update_ms: i64,
     blocks_generation: u64,
 
@@ -142,6 +149,7 @@ pub const WindowManager = struct {
     animation_monitor: ?*Monitor,
     gesture: GestureState,
     gestures: ?gesture_mod.Gestures,
+    gestures_init_failed: bool,
 
     running: bool,
     next_spawn_floating: bool = false,
@@ -184,7 +192,6 @@ pub const WindowManager = struct {
             .bars = null,
             .font = null,
             .blocks = .empty,
-            .pending_reap = .empty,
             .next_block_update_ms = 0,
             .blocks_generation = 0,
             .chord = .{},
@@ -194,6 +201,7 @@ pub const WindowManager = struct {
             .animation_monitor = null,
             .gesture = .{},
             .gestures = null,
+            .gestures_init_failed = false,
             .running = true,
             .last_motion_monitor = null,
         };
@@ -211,7 +219,7 @@ pub const WindowManager = struct {
     pub fn openSharedFont(self: *WindowManager) ?*xlib.XftFont {
         const font_name_z = self.allocator.dupeSentinel(u8, self.config.font, 0) catch return null;
         defer self.allocator.free(font_name_z);
-        return xlib.XftFontOpenName(self.display.handle, self.display.screen, font_name_z);
+        return font_mod.openLeanFont(self.display.handle, self.display.screen, font_name_z);
     }
 
     pub fn closeSharedFont(self: *WindowManager) void {
@@ -226,17 +234,39 @@ pub const WindowManager = struct {
         self.display.setRootEventMask(multi_monitor);
     }
 
+    fn selectedMonitorUsesScrolling(self: *const WindowManager) bool {
+        const mon = self.selected_monitor orelse return false;
+        return core.isScrollingLayout(mon);
+    }
+
+    /// Lazily initializes libinput touchpad gestures only when scrolling
+    /// layout is active, and suspends the device fd whenever the focused
+    /// monitor is on a non-scrolling layout so idle/non-scrolling wakeups stay zero.
     pub fn syncGestures(self: *WindowManager) void {
         if (!gesture_mod.enabled) return;
-        if (self.config.gesture_enabled and self.gestures == null) {
-            self.gestures = gesture_mod.Gestures.init() catch |err| blk: {
-                std.debug.print("touchpad gestures unavailable: {s}\n", .{@errorName(err)});
-                break :blk null;
-            };
-            if (self.gestures != null) log.debug("touchpad gestures enabled\n", .{});
-        } else if (!self.config.gesture_enabled and self.gestures != null) {
-            self.gestures.?.deinit();
-            self.gestures = null;
+        if (!self.config.gesture_enabled) {
+            if (self.gestures) |*gestures| {
+                gestures.deinit();
+                self.gestures = null;
+                self.gesture = .{};
+            }
+            return;
+        }
+
+        const want_active = self.selectedMonitorUsesScrolling();
+        if (want_active) {
+            if (self.gestures) |*gestures| {
+                gestures.setSuspended(false);
+            } else if (!self.gestures_init_failed) {
+                self.gestures = gesture_mod.Gestures.init() catch |err| blk: {
+                    self.gestures_init_failed = true;
+                    std.debug.print("touchpad gestures unavailable: {s}\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                if (self.gestures != null) log.debug("touchpad gestures enabled\n", .{});
+            }
+        } else if (self.gestures) |*gestures| {
+            gestures.setSuspended(true);
             self.gesture = .{};
         }
     }
@@ -245,8 +275,7 @@ pub const WindowManager = struct {
     pub fn deinit(self: *WindowManager) void {
         self.clearBlocks();
         self.blocks.deinit(self.allocator);
-        self.reapPendingChildren();
-        self.pending_reap.deinit(self.allocator);
+        self.reapChildren();
 
         if (self.gestures) |*gestures| {
             gestures.deinit();
@@ -265,13 +294,23 @@ pub const WindowManager = struct {
 
         var mon = self.monitors;
         while (mon) |m| {
-            const next = m.next;
+            const next_mon = m.next;
+            var c = m.clients;
+            while (c) |client| {
+                const next_client = client.next;
+                client_mod.destroy(self.allocator, client);
+                c = next_client;
+            }
+            m.clients = null;
+            m.stack = null;
+            m.sel = null;
             monitor_mod.destroy(self.allocator, m);
-            mon = next;
+            mon = next_mon;
         }
         self.monitors = null;
         self.selected_monitor = null;
 
+        self.cursors.deinit(self.display.handle);
         _ = xlib.XDestroyWindow(self.display.handle, self.wm_check_window);
 
         self.display.close();
@@ -561,24 +600,19 @@ pub const WindowManager = struct {
 
     pub fn clearBlocks(self: *WindowManager) void {
         for (self.blocks.items) |*block| {
-            block.deinit(&self.pending_reap, self.allocator);
+            block.deinit();
         }
         self.blocks.clearRetainingCapacity();
         self.blocks_generation +%= 1;
     }
 
-    pub fn reapPendingChildren(self: *WindowManager) void {
-        var i: usize = self.pending_reap.items.len;
-        while (i > 0) {
-            i -= 1;
-            const pid = self.pending_reap.items[i];
-            const res = std.c.waitpid(pid, null, std.c.W.NOHANG);
-            if (res == pid or res < 0) {
-                _ = self.pending_reap.swapRemove(i);
+    pub fn reapChildren(self: *WindowManager) void {
+        while (true) {
+            const pid = std.c.waitpid(-1, null, std.c.W.NOHANG);
+            if (pid <= 0) break;
+            for (self.blocks.items) |*block| {
+                block.onChildReaped(pid);
             }
-        }
-        for (self.blocks.items) |*block| {
-            block.reapShell();
         }
     }
 
@@ -653,6 +687,10 @@ pub const WindowManager = struct {
         bar_mod.invalidateBars(self.bars);
     }
 
+    pub fn invalidateBarBlocks(self: *WindowManager) void {
+        bar_mod.invalidateBarBlocks(self.bars);
+    }
+
     pub fn invalidateBarForMonitor(self: *WindowManager, monitor: *Monitor) void {
         var current = self.bars;
         while (current) |bar| : (current = bar.next) {
@@ -660,6 +698,34 @@ pub const WindowManager = struct {
                 bar.invalidate();
                 return;
             }
+        }
+    }
+
+    pub fn invalidateBarLeftForMonitor(self: *WindowManager, monitor: *Monitor) void {
+        var current = self.bars;
+        while (current) |bar| : (current = bar.next) {
+            if (bar.monitor == monitor) {
+                bar.invalidateLeft();
+                return;
+            }
+        }
+    }
+
+    pub fn invalidateBarScrollForMonitor(self: *WindowManager, monitor: *Monitor) void {
+        var current = self.bars;
+        while (current) |bar| : (current = bar.next) {
+            if (bar.monitor == monitor) {
+                bar.invalidateScrollIndicator();
+                return;
+            }
+        }
+    }
+
+    pub fn drawBars(self: *WindowManager) void {
+        var current_bar = self.bars;
+        while (current_bar) |bar| {
+            bar.draw(self.display.handle, self.config, self.blocks.items);
+            current_bar = bar.next;
         }
     }
 
@@ -749,7 +815,8 @@ pub const WindowManager = struct {
 
     /// Walk the existing window tree and call `manageFn` for each window
     /// that should be managed. Non-transient windows are processed first
-    /// so transient (dialog) windows can be stacked on top.
+    /// so transient (dialog) windows can be stacked on top, using a single
+    /// XGetWindowAttributes + XGetTransientForHint pass.
     pub fn scanExistingWindows(self: *WindowManager, manageFn: fn (xlib.Window, *xlib.XWindowAttributes, *WindowManager) void) void {
         var root_return: xlib.Window = undefined;
         var parent_return: xlib.Window = undefined;
@@ -759,38 +826,43 @@ pub const WindowManager = struct {
         if (xlib.XQueryTree(self.display.handle, self.display.root, &root_return, &parent_return, &children, &num_children) == 0) {
             return;
         }
+        defer if (children != null) {
+            _ = xlib.XFree(@ptrCast(children));
+        };
+
+        const TransientEntry = struct {
+            win: xlib.Window,
+            attrs: xlib.XWindowAttributes,
+        };
+        var transients: std.ArrayListUnmanaged(TransientEntry) = .empty;
+        defer transients.deinit(self.allocator);
 
         var index: c_uint = 0;
         while (index < num_children) : (index += 1) {
+            const win = children[index];
             var window_attrs: xlib.XWindowAttributes = undefined;
-            if (xlib.XGetWindowAttributes(self.display.handle, children[index], &window_attrs) == 0) {
+            if (xlib.XGetWindowAttributes(self.display.handle, win, &window_attrs) == 0) {
                 continue;
             }
             if (window_attrs.override_redirect != 0) continue;
 
             var trans: xlib.Window = 0;
-            if (xlib.XGetTransientForHint(self.display.handle, children[index], &trans) != 0) continue;
+            const is_transient = xlib.XGetTransientForHint(self.display.handle, win, &trans) != 0;
 
-            if (window_attrs.map_state == IsViewable or self.getState(children[index]) == IconicState) {
-                manageFn(children[index], &window_attrs, self);
-            }
-        }
-
-        index = 0;
-        while (index < num_children) : (index += 1) {
-            var window_attrs: xlib.XWindowAttributes = undefined;
-            if (xlib.XGetWindowAttributes(self.display.handle, children[index], &window_attrs) == 0) {
-                continue;
-            }
-            var trans: xlib.Window = 0;
-            if (xlib.XGetTransientForHint(self.display.handle, children[index], &trans) != 0) {
-                if (window_attrs.map_state == IsViewable or self.getState(children[index]) == IconicState) {
-                    manageFn(children[index], &window_attrs, self);
+            if (window_attrs.map_state == IsViewable or self.getState(win) == IconicState) {
+                if (is_transient) {
+                    transients.append(self.allocator, .{ .win = win, .attrs = window_attrs }) catch {
+                        manageFn(win, &window_attrs, self);
+                    };
+                } else {
+                    manageFn(win, &window_attrs, self);
                 }
             }
         }
 
-        if (children != null) _ = xlib.XFree(@ptrCast(children));
+        for (transients.items) |*entry| {
+            manageFn(entry.win, &entry.attrs, self);
+        }
     }
 
     /// Reads the ICCCM WM_STATE property for a window.
@@ -843,8 +915,6 @@ pub const WindowManager = struct {
         var prev_blocks_gen: u64 = self.blocks_generation;
         var first_pass = true;
 
-        _ = xlib.XSync(self.display.handle, xlib.False);
-
         while (self.running) {
             while (xlib.XPending(self.display.handle) > 0) {
                 var event = self.display.nextEvent();
@@ -870,50 +940,33 @@ pub const WindowManager = struct {
                         }
                     }
                 }
-                if (block_changed) self.invalidateBars();
+                if (block_changed) self.invalidateBarBlocks();
             }
 
-            self.reapPendingChildren();
+            if (spawn_mod.consumeSigchld()) {
+                self.reapChildren();
+            }
             tickFn(self);
 
             const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             if (self.anyBarVisible() and now_ms >= self.next_block_update_ms) {
-                var close_fds_buf: [2]std.posix.fd_t = undefined;
-                var close_fds_len: usize = 0;
-                if (self.x11_fd >= 0) {
-                    close_fds_buf[close_fds_len] = self.x11_fd;
-                    close_fds_len += 1;
-                }
-                if (self.gestures) |g| {
-                    if (g.fd >= 0) {
-                        close_fds_buf[close_fds_len] = g.fd;
-                        close_fds_len += 1;
-                    }
-                }
-                const close_fds = close_fds_buf[0..close_fds_len];
-
                 var block_changed = false;
                 var next_due: i64 = std.math.maxInt(i64);
                 for (self.blocks.items) |*block| {
-                    if (block.update(self.io, now_ms, close_fds)) {
+                    if (block.update(self.io, now_ms)) {
                         block_changed = true;
                     }
                     if (block.nextUpdateMs(now_ms)) |due| {
                         if (due < next_due) next_due = due;
                     }
                 }
-                if (block_changed) self.invalidateBars();
+                if (block_changed) self.invalidateBarBlocks();
                 self.next_block_update_ms = next_due;
             }
 
-            var current_bar = self.bars;
-            while (current_bar) |bar| {
-                bar.draw(self.display.handle, self.config, self.blocks.items);
-                current_bar = bar.next;
-            }
+            self.drawBars();
 
-            _ = xlib.XFlush(self.display.handle);
-
+            // XPending flushes Xlib's output buffer before checking for queued events.
             if (xlib.XPending(self.display.handle) > 0) {
                 fds[1].revents = 0;
                 prev_shell_count = 0;
@@ -922,7 +975,7 @@ pub const WindowManager = struct {
             }
 
             fds[0] = .{ .fd = self.x11_fd, .events = std.posix.POLL.IN, .revents = 0 };
-            fds[1] = .{ .fd = if (self.gestures) |gestures| gestures.fd else -1, .events = std.posix.POLL.IN, .revents = 0 };
+            fds[1] = .{ .fd = if (self.gestures) |*gestures| gestures.pollFd() else -1, .events = std.posix.POLL.IN, .revents = 0 };
             var nfds: usize = 2;
             prev_shell_count = 0;
             for (self.blocks.items, 0..) |*block, idx| {
@@ -968,6 +1021,7 @@ pub const WindowManager = struct {
         self.closeSharedFont();
 
         self.config.resetForReload();
+        self.gestures_init_failed = false;
 
         loadFn(self);
 
@@ -984,11 +1038,12 @@ pub const WindowManager = struct {
         self.next_block_update_ms = 0;
 
         self.grabKeybinds();
+        font_mod.trimHeap();
     }
 };
 
 pub fn computePollTimeoutMs(animation_active: bool, any_bar_visible: bool, next_block_update_ms: i64, now_ms: i64) i32 {
-    if (animation_active) return 16;
+    if (animation_active) return 8;
     if (!any_bar_visible or next_block_update_ms == std.math.maxInt(i64)) return -1;
     if (next_block_update_ms <= now_ms) return 0;
     const diff = next_block_update_ms - now_ms;
@@ -997,8 +1052,8 @@ pub fn computePollTimeoutMs(animation_active: bool, any_bar_visible: bool, next_
 
 test "computePollTimeoutMs handles animation, hidden bars, static bars, and deadlines" {
     const testing = std.testing;
-    try testing.expectEqual(@as(i32, 16), computePollTimeoutMs(true, true, 5000, 1000));
-    try testing.expectEqual(@as(i32, 16), computePollTimeoutMs(true, false, 5000, 1000));
+    try testing.expectEqual(@as(i32, 8), computePollTimeoutMs(true, true, 5000, 1000));
+    try testing.expectEqual(@as(i32, 8), computePollTimeoutMs(true, false, 5000, 1000));
     try testing.expectEqual(@as(i32, -1), computePollTimeoutMs(false, false, 5000, 1000));
     try testing.expectEqual(@as(i32, -1), computePollTimeoutMs(false, true, std.math.maxInt(i64), 1000));
     try testing.expectEqual(@as(i32, 0), computePollTimeoutMs(false, true, 1000, 1500));

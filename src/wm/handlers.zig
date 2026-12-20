@@ -67,7 +67,7 @@ fn handleMapRequest(event: *xlib.XMapRequestEvent, wm: *WindowManager) void {
 fn handleConfigureRequest(event: *xlib.XConfigureRequestEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleConfigureRequest(event)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
             return;
         }
     }
@@ -136,7 +136,25 @@ fn handleKeyPress(event: *xlib.XKeyEvent, wm: *WindowManager) void {
         if (overlay.handleKey(keysym)) return;
     }
 
-    const clean_state = event.state & ~@as(c_uint, xlib.LockMask | xlib.Mod2Mask);
+    const clean_state = cleanMask(event.state, wm);
+
+    if (wm.chord.index == 0) {
+        var has_partial = false;
+        for (wm.config.keybinds.items) |keybind| {
+            if (keybind.key_count == 0) continue;
+            if (keybind.keys[0].keysym != keysym or keybind.keys[0].mod_mask != clean_state) continue;
+            if (keybind.key_count == 1) {
+                actions.executeAction(keybind.action, keybind.int_arg, keybind.str_arg, wm);
+                return;
+            }
+            has_partial = true;
+        }
+        if (has_partial) {
+            _ = wm.chord.push(wm.io, .{ .mod_mask = clean_state, .keysym = keysym });
+            wm.chord.grabKeyboard(wm.display.handle, wm.display.root);
+        }
+        return;
+    }
 
     if (wm.chord.isTimedOut(wm.io)) {
         wm.chord.reset(wm.display.handle);
@@ -204,11 +222,19 @@ fn cleanMask(mask: c_uint, wm: *WindowManager) c_uint {
 }
 
 fn handleExpose(event: *xlib.XExposeEvent, wm: *WindowManager) void {
-    if (event.count != 0) return;
     if (bar_mod.windowToBar(wm.bars, event.window)) |bar| {
-        bar.invalidate();
-        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
-        _ = xlib.XFlush(wm.display.handle);
+        bar.handleExpose(wm.display.handle, event.x, event.y, event.width, event.height, wm.config, wm.blocks.items);
+        if (event.count == 0) {
+            _ = xlib.XFlush(wm.display.handle);
+        }
+        return;
+    }
+    if (event.count == 0) {
+        if (wm.overlay) |overlay| {
+            if (overlay.isOverlayWindow(event.window)) {
+                overlay.handleExpose(wm.display.handle);
+            }
+        }
     }
 }
 
@@ -248,6 +274,7 @@ fn handleButtonPress(event: *xlib.XButtonEvent, wm: *WindowManager) void {
                 core.unfocusClient(selmon.sel, true, wm);
             }
             wm.selected_monitor = monitor;
+            wm.syncGestures();
             core.focus(null, wm);
         }
     }
@@ -299,7 +326,7 @@ fn handleButtonPress(event: *xlib.XButtonEvent, wm: *WindowManager) void {
 fn handleClientMessage(event: *xlib.XClientMessageEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleClientMessage(event)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
             return;
         }
     }
@@ -338,7 +365,7 @@ fn handleClientMessage(event: *xlib.XClientMessageEvent, wm: *WindowManager) voi
 fn handleDestroyNotify(event: *xlib.XDestroyWindowEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleDestroyNotify(event.window)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
             return;
         }
     }
@@ -351,7 +378,7 @@ fn handleDestroyNotify(event: *xlib.XDestroyWindowEvent, wm: *WindowManager) voi
 fn handleUnmapNotify(event: *xlib.XUnmapEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleUnmapNotify(event.window)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
             return;
         }
     }
@@ -378,6 +405,7 @@ fn handleEnterNotify(event: *xlib.XCrossingEvent, wm: *WindowManager) void {
             core.unfocusClient(sel.sel, true, wm);
         }
         wm.selected_monitor = target_mon;
+        wm.syncGestures();
     } else if (client == null) {
         return;
     } else if (selmon) |sel| {
@@ -406,6 +434,7 @@ fn handleMotionNotify(event: *xlib.XMotionEvent, wm: *WindowManager) void {
             core.unfocusClient(selmon.sel, true, wm);
         }
         wm.selected_monitor = target_mon;
+        wm.syncGestures();
         core.focus(null, wm);
     }
     wm.last_motion_monitor = target_mon;
@@ -418,7 +447,7 @@ fn handlePropertyNotify(event: *xlib.XPropertyEvent, wm: *WindowManager) void {
 
     if (wm.getSystray()) |tray| {
         if (tray.handlePropertyNotify(event)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
             return;
         }
     }
@@ -439,14 +468,18 @@ fn handlePropertyNotify(event: *xlib.XPropertyEvent, wm: *WindowManager) void {
         client.hints_valid = false;
     } else if (event.atom == xlib.XA_WM_HINTS) {
         core.updateWmHints(client, wm);
-        if (client.monitor) |monitor| wm.invalidateBarForMonitor(monitor);
+        if (client.monitor) |monitor| wm.invalidateBarLeftForMonitor(monitor);
     } else if (event.atom == wm.atoms.wm_protocols) {
         client.protocols_valid = false;
     } else if (event.atom == xlib.XA_WM_CLASS) {
         client.class_valid = false;
     } else if (event.atom == xlib.XA_WM_NAME or event.atom == wm.atoms.net_wm_name) {
-        core.updateTitle(client, wm);
-        core.applyFullscreenRule(client, wm);
+        if (wm.config.has_fullscreen_rules and !client.rule_fullscreen and !client.is_fullscreen) {
+            if (wm.config.has_title_rules) {
+                core.updateTitle(client, wm);
+            }
+            core.applyFullscreenRule(client, wm);
+        }
     } else if (event.atom == wm.atoms.net_wm_window_type) {
         core.updateWindowType(client, wm);
     }
@@ -474,7 +507,7 @@ fn handleMappingNotify(event: *xlib.XMappingEvent, wm: *WindowManager) void {
 fn handleReparentNotify(event: *xlib.XReparentEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleReparentNotify(event.window, event.parent)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
         }
     }
 }
@@ -482,7 +515,7 @@ fn handleReparentNotify(event: *xlib.XReparentEvent, wm: *WindowManager) void {
 fn handleMapNotify(event: *xlib.c.XMapEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleMapNotify(event.window)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
         }
     }
 }
@@ -490,7 +523,7 @@ fn handleMapNotify(event: *xlib.c.XMapEvent, wm: *WindowManager) void {
 fn handleResizeRequest(event: *xlib.XResizeRequestEvent, wm: *WindowManager) void {
     if (wm.getSystray()) |tray| {
         if (tray.handleResizeRequest(event.window, event.width, event.height)) {
-            wm.invalidateBars();
+            wm.invalidateBarBlocks();
         }
     }
 }

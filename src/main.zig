@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const actions = @import("wm/actions.zig");
@@ -6,12 +7,14 @@ const handlers = @import("wm/handlers.zig");
 const window_manager = @import("wm/wm.zig");
 const config_mod = @import("config/config.zig");
 const lua = @import("config/lua.zig");
+const font_mod = @import("x11/font.zig");
+const spawn_mod = @import("spawn.zig");
 const log = @import("log.zig");
 
 const WindowManager = window_manager.WindowManager;
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    const allocator = if (builtin.mode == .debug) init.gpa else std.heap.c_allocator;
     const env = init.environ_map;
 
     const default_config_path = try getConfigPath(allocator, env);
@@ -68,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("failed to init lua, using defaults\n", .{});
         config_mod.initializeDefaultConfig(&config);
     }
+    font_mod.trimHeap();
 
     var wm = WindowManager.init(allocator, config, config_path, env, init.io) catch |err| {
         std.debug.print("failed to start window manager: {}\n", .{err});
@@ -79,8 +83,11 @@ pub fn main(init: std.process.Init) !void {
     log.debug("successfully became window manager\n", .{});
     log.debug("atoms initialized with EWMH support\n", .{});
 
+    spawn_mod.installSigchldHandler();
     wm.grabKeybinds();
     wm.scanExistingWindows(window_manager.core.manage);
+    wm.drawBars();
+    wm.display.flush();
 
     try runAutostartCommands(&wm);
     log.debug("entering event loop\n", .{});
@@ -194,6 +201,8 @@ test {
     _ = @import("wm/wm.zig");
     _ = @import("config/lua.zig");
     _ = @import("bar/blocks/blocks.zig");
+    _ = @import("bar/blocks/datetime.zig");
     _ = @import("bar/blocks/shell.zig");
     _ = @import("input/gesture.zig");
+    _ = @import("spawn.zig");
 }

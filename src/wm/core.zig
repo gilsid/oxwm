@@ -31,7 +31,9 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
     client.old_border_width = window_attrs.border_width;
     client.border_width = wm.config.border_width;
 
-    updateTitle(client, wm);
+    if (wm.config.has_title_rules) {
+        updateTitle(client, wm);
+    }
 
     if (xlib.XGetTransientForHint(wm.display.handle, win, &trans) != 0) {
         if (client_mod.windowToClient(wm.monitors, trans)) |transient_client| {
@@ -82,7 +84,10 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
         win,
         xlib.EnterWindowMask | xlib.FocusChangeMask | xlib.PropertyChangeMask | xlib.StructureNotifyMask,
     );
-    grabbuttons(client, false, wm);
+    const will_focus_immediately = client.monitor == wm.selected_monitor and client_mod.isVisible(client);
+    if (!will_focus_immediately) {
+        grabbuttons(client, false, wm);
+    }
 
     if (!client.is_floating) {
         client.is_floating = trans != 0 or client.is_fixed;
@@ -97,8 +102,12 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
     client_mod.attachStack(client);
 
     _ = xlib.XChangeProperty(wm.display.handle, wm.display.root, wm.atoms.net_client_list, xlib.XA_WINDOW, 32, xlib.PropModeAppend, @ptrCast(&client.window), 1);
-    _ = xlib.XMoveResizeWindow(wm.display.handle, client.window, client.x + 2 * wm.display.screenWidth(), client.y, @intCast(client.width), @intCast(client.height));
-    client.is_hidden = true;
+    if (!client_mod.isVisible(client)) {
+        _ = xlib.XMoveResizeWindow(wm.display.handle, client.window, client.x + 2 * wm.display.screenWidth(), client.y, @intCast(client.width), @intCast(client.height));
+        client.is_hidden = true;
+    } else {
+        client.is_hidden = false;
+    }
     setClientState(client, NormalState, wm);
 
     if (client.monitor == wm.selected_monitor) {
@@ -112,7 +121,7 @@ pub fn manage(win: xlib.Window, window_attrs: *xlib.XWindowAttributes, wm: *Wind
     }
 
     arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     _ = xlib.XMapWindow(wm.display.handle, win);
     focus(null, wm);
 
@@ -169,7 +178,7 @@ pub fn unmanage(client: *Client, destroyed: bool, wm: *WindowManager) void {
     client_mod.destroy(wm.allocator, client);
     updateClientList(wm);
     if (client_monitor) |monitor| {
-        wm.invalidateBarForMonitor(monitor);
+        wm.invalidateBarLeftForMonitor(monitor);
     } else {
         wm.invalidateBars();
     }
@@ -192,9 +201,11 @@ pub fn focus(target_client: ?*Client, wm: *WindowManager) void {
     }
 
     var urgency_cleared = false;
+    var monitor_changed = false;
     if (focus_client) |client| {
         if (client.monitor != selmon) {
             wm.selected_monitor = client.monitor;
+            monitor_changed = true;
         }
         if (client.is_urgent) {
             setUrgent(client, false, wm);
@@ -216,6 +227,7 @@ pub fn focus(target_client: ?*Client, wm: *WindowManager) void {
 
     const current_selmon = wm.selected_monitor orelse return;
     current_selmon.sel = focus_client;
+    if (monitor_changed) wm.syncGestures();
 
     if (focus_client) |client| {
         if (isScrollingLayout(current_selmon)) {
@@ -223,8 +235,10 @@ pub fn focus(target_client: ?*Client, wm: *WindowManager) void {
         }
     }
 
-    if (urgency_cleared or (isScrollingLayout(current_selmon) and wm.config.scroll_indicator)) {
-        wm.invalidateBarForMonitor(current_selmon);
+    if (urgency_cleared) {
+        wm.invalidateBarLeftForMonitor(current_selmon);
+    } else if (isScrollingLayout(current_selmon) and wm.config.scroll_indicator) {
+        wm.invalidateBarScrollForMonitor(current_selmon);
     }
 }
 
@@ -291,7 +305,7 @@ pub fn arrange(monitor: *Monitor, wm: *WindowManager) void {
         }
     }
     restack(monitor, wm);
-    if (isScrollingLayout(monitor) and wm.config.scroll_indicator) wm.invalidateBarForMonitor(monitor);
+    if (isScrollingLayout(monitor) and wm.config.scroll_indicator) wm.invalidateBarScrollForMonitor(monitor);
 }
 
 pub fn showhide(monitor: *Monitor, wm: *WindowManager) void {
@@ -434,7 +448,7 @@ pub fn tickAnimations(wm: *WindowManager) void {
             monitor.scroll_offset = new_offset;
             if (isScrollingLayout(monitor)) {
                 scrolling.scroll(monitor);
-                if (wm.config.scroll_indicator) wm.invalidateBarForMonitor(monitor);
+                if (wm.config.scroll_indicator) wm.invalidateBarScrollForMonitor(monitor);
             } else {
                 arrange(monitor, wm);
             }
@@ -554,7 +568,7 @@ fn gestureUpdate(event: gesture_mod.Event, wm: *WindowManager) void {
 
     const geo = scrolling.geometry(monitor);
     const min_position: f64 = @floatFromInt(-geo.available_w);
-    const max_position: f64 = @floatFromInt(scrolling.contentWidth(monitor));
+    const max_position: f64 = @floatFromInt(scrolling.contentWidthWithGeo(monitor, geo));
 
     wm.gesture.position = @max(min_position, @min(wm.gesture.position + delta, max_position));
     wm.gesture.push(delta, nowMs(wm));
@@ -563,7 +577,7 @@ fn gestureUpdate(event: gesture_mod.Event, wm: *WindowManager) void {
     if (new_offset != monitor.scroll_offset) {
         monitor.scroll_offset = new_offset;
         scrolling.scroll(monitor);
-        if (wm.config.scroll_indicator) wm.invalidateBarForMonitor(monitor);
+        if (wm.config.scroll_indicator) wm.invalidateBarScrollForMonitor(monitor);
     }
 }
 
@@ -656,13 +670,7 @@ pub fn updateProtocols(client: *Client, wm: *WindowManager) void {
 }
 
 pub fn applyFullscreenRule(client: *Client, wm: *WindowManager) void {
-    if (client.rule_fullscreen or client.is_fullscreen) return;
-
-    var has_fullscreen_rule = false;
-    for (wm.config.rules.items) |rule| {
-        if (rule.is_fullscreen) has_fullscreen_rule = true;
-    }
-    if (!has_fullscreen_rule) return;
+    if (client.rule_fullscreen or client.is_fullscreen or !wm.config.has_fullscreen_rules) return;
 
     if (!client.class_valid) updateClassHint(client, wm);
 
@@ -680,15 +688,22 @@ pub fn applyFullscreenRule(client: *Client, wm: *WindowManager) void {
 }
 
 pub fn applyRules(client: *Client, wm: *WindowManager) void {
+    client.is_floating = false;
+    client.tags = 0;
+    client.rule_fullscreen = false;
+
+    if (wm.config.rules.items.len == 0) {
+        const monitor = client.monitor orelse return;
+        client.tags = monitor.tagset[monitor.sel_tags];
+        return;
+    }
+
     if (!client.class_valid) updateClassHint(client, wm);
 
     const class_str = client.classSlice();
     const instance_str = client.instanceSlice();
     const title_str = std.mem.sliceTo(&client.name, 0);
 
-    client.is_floating = false;
-    client.tags = 0;
-    client.rule_fullscreen = false;
     var rule_focus = false;
 
     for (wm.config.rules.items) |rule| {
@@ -846,10 +861,22 @@ pub fn getAtomProp(client: *Client, prop: xlib.Atom, wm: *WindowManager) xlib.At
 }
 
 pub fn getTextProp(window: xlib.Window, atom: xlib.Atom, text: *[256]u8, wm: *WindowManager) bool {
-    var name: xlib.XTextProperty = undefined;
+    var name: xlib.XTextProperty = .{
+        .value = null,
+        .encoding = 0,
+        .format = 0,
+        .nitems = 0,
+    };
     text[0] = 0;
 
-    if (xlib.XGetTextProperty(wm.display.handle, window, &name, atom) == 0 or name.nitems == 0) {
+    if (xlib.XGetTextProperty(wm.display.handle, window, &name, atom) == 0) {
+        return false;
+    }
+    defer if (name.value != null) {
+        _ = xlib.XFree(@ptrCast(name.value));
+    };
+
+    if (name.nitems == 0) {
         return false;
     }
 
@@ -858,18 +885,21 @@ pub fn getTextProp(window: xlib.Window, atom: xlib.Atom, text: *[256]u8, wm: *Wi
         @memcpy(text[0..len], name.value[0..len]);
         text[len] = 0;
     } else {
-        var list: [*c][*c]u8 = undefined;
-        var count: c_int = undefined;
-        if (xlib.XmbTextPropertyToTextList(wm.display.handle, &name, &list, &count) >= xlib.Success and count > 0 and list[0] != null) {
-            const str = std.mem.sliceTo(list[0], 0);
-            const copy_len = @min(str.len, 255);
-            @memcpy(text[0..copy_len], str[0..copy_len]);
-            text[copy_len] = 0;
-            xlib.XFreeStringList(list);
+        var list: [*c][*c]u8 = null;
+        var count: c_int = 0;
+        if (xlib.XmbTextPropertyToTextList(wm.display.handle, &name, &list, &count) >= xlib.Success) {
+            if (list != null) {
+                defer xlib.XFreeStringList(list);
+                if (count > 0 and list[0] != null) {
+                    const str = std.mem.sliceTo(list[0], 0);
+                    const copy_len = @min(str.len, 255);
+                    @memcpy(text[0..copy_len], str[0..copy_len]);
+                    text[copy_len] = 0;
+                }
+            }
         }
     }
     text[255] = 0;
-    _ = xlib.XFree(@ptrCast(name.value));
     return true;
 }
 
@@ -1021,6 +1051,7 @@ fn applyPertag(monitor: *Monitor, wm: *WindowManager) void {
         monitor.show_bar = new_show_bar;
         window_manager.actions.updateBarVisibility(monitor, wm);
     }
+    wm.syncGestures();
 }
 
 pub fn view(tag_mask: u32, wm: *WindowManager) void {
@@ -1048,7 +1079,7 @@ pub fn view(tag_mask: u32, wm: *WindowManager) void {
             applyPertag(monitor, wm);
             focusTopClient(monitor, wm);
             arrange(monitor, wm);
-            wm.invalidateBarForMonitor(monitor);
+            wm.invalidateBarLeftForMonitor(monitor);
             log.debug("view: toggle-back tag_mask={d}\n", .{monitor.tagset[monitor.sel_tags]});
             return;
         },
@@ -1084,7 +1115,7 @@ pub fn viewSwitch(tag_mask: u32, wm: *WindowManager) void {
 
     focusTopClient(monitor, wm);
     arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     log.debug("view: tag_mask={d}\n", .{monitor.tagset[monitor.sel_tags]});
 }
 

@@ -4,11 +4,13 @@ const client_mod = @import("../client.zig");
 const config_mod = @import("../config/config.zig");
 const lua = @import("../config/lua.zig");
 const core = @import("core.zig");
+const handlers = @import("handlers.zig");
 const tiling = @import("../layouts/tiling.zig");
 const monitor_mod = @import("../monitor.zig");
 const bar_mod = @import("../bar/bar.zig");
 const wm_mod = @import("wm.zig");
 const xlib = @import("../x11/xlib.zig");
+const spawn_mod = @import("../spawn.zig");
 const log = @import("../log.zig");
 
 const Client = client_mod.Client;
@@ -16,63 +18,16 @@ const Monitor = monitor_mod.Monitor;
 const WindowManager = wm_mod.WindowManager;
 
 const snap_distance: i32 = 32;
-
-// execvpeZ removed in zig 0.16 std lib rework (codeberg.org/ziglang/zig/issues/31694) with no replacement
-extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-
-pub fn spawnChildSetup(wm: *WindowManager) void {
-    _ = std.c.setsid();
-    if (wm.x11_fd >= 0) _ = std.c.close(@intCast(wm.x11_fd));
-    if (wm.gestures) |g| {
-        if (g.fd >= 0) _ = std.c.close(@intCast(g.fd));
-    }
-    const sigchld_handler = std.posix.Sigaction{
-        .handler = .{ .handler = std.posix.SIG.DFL },
-        .mask = std.mem.zeroes(std.posix.sigset_t),
-        .flags = 0,
-    };
-    std.posix.sigaction(.CHLD, &sigchld_handler, null);
-}
+const drag_frame_ms: c_ulong = 8;
 
 pub fn spawnCommand(wm: *WindowManager, cmd: []const u8) void {
+    _ = wm;
     log.debug("running cmd: {s}\n", .{cmd});
-    const pid = std.c.fork();
-    if (pid < 0) return;
-    if (pid == 0) {
-        const grandchild = std.c.fork();
-        if (grandchild < 0) std.c._exit(1);
-        if (grandchild != 0) std.c._exit(0);
-        spawnChildSetup(wm);
-        var cmd_buf: [1024]u8 = undefined;
-        if (cmd.len >= cmd_buf.len) std.c._exit(1);
-        @memcpy(cmd_buf[0..cmd.len], cmd);
-        cmd_buf[cmd.len] = 0;
-        const argv = [_:null]?[*:0]const u8{ "sh", "-c", @ptrCast(&cmd_buf) };
-        _ = execvp("sh", &argv);
-        std.c._exit(1);
-    }
-    _ = std.c.waitpid(pid, null, 0);
+    _ = spawn_mod.spawnDetachedCommand(cmd);
 }
 
 pub fn spawnTerminal(wm: *WindowManager) void {
-    const pid = std.c.fork();
-    if (pid < 0) return;
-    if (pid == 0) {
-        const grandchild = std.c.fork();
-        if (grandchild < 0) std.c._exit(1);
-        if (grandchild != 0) std.c._exit(0);
-        spawnChildSetup(wm);
-        var term_buf: [256]u8 = undefined;
-        const terminal = wm.config.terminal;
-        if (terminal.len >= term_buf.len) std.c._exit(1);
-        @memcpy(term_buf[0..terminal.len], terminal);
-        term_buf[terminal.len] = 0;
-        const term_ptr: [*:0]const u8 = @ptrCast(&term_buf);
-        const argv = [_:null]?[*:0]const u8{term_ptr};
-        _ = execvp(term_ptr, &argv);
-        std.c._exit(1);
-    }
-    _ = std.c.waitpid(pid, null, 0);
+    _ = spawn_mod.spawnDetachedSingle(wm.config.terminal);
 }
 
 pub fn movestack(direction: i32, wm: *WindowManager) void {
@@ -169,9 +124,10 @@ pub fn toggleView(tag_mask: u32, wm: *WindowManager) void {
             updateBarVisibility(monitor, wm);
         }
 
+        wm.syncGestures();
         core.focusTopClient(monitor, wm);
         core.arrange(monitor, wm);
-        wm.invalidateBarForMonitor(monitor);
+        wm.invalidateBarLeftForMonitor(monitor);
     }
 }
 
@@ -183,7 +139,7 @@ pub fn toggleClientTag(tag_mask: u32, wm: *WindowManager) void {
         client.tags = new_tags;
         core.focusTopClient(monitor, wm);
         core.arrange(monitor, wm);
-        wm.invalidateBarForMonitor(monitor);
+        wm.invalidateBarLeftForMonitor(monitor);
     }
 }
 
@@ -296,7 +252,7 @@ pub fn tagClient(tag_mask: u32, wm: *WindowManager) void {
     client.tags = tag_mask;
     core.focusTopClient(monitor, wm);
     core.arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     log.debug("tag_client: window=0x{x} tag_mask={d}\n", .{ client.window, tag_mask });
 }
 
@@ -486,8 +442,9 @@ pub fn cycleLayout(wm: *WindowManager) void {
     if (new_lt != @intFromEnum(config_mod.Layouts.scrolling)) {
         monitor.scroll_offset = 0;
     }
+    wm.syncGestures();
     core.arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
         log.debug("cycle_layout: {s}\n", .{layout.symbol});
     }
@@ -507,8 +464,9 @@ pub fn setLayout(layout_name: ?[]const u8, wm: *WindowManager) void {
     if (new_lt != @intFromEnum(config_mod.Layouts.scrolling)) {
         monitor.scroll_offset = 0;
     }
+    wm.syncGestures();
     core.arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
         log.debug("set_layout: {s}\n", .{layout.symbol});
     }
@@ -522,8 +480,9 @@ pub fn setLayoutIndex(index: u32, wm: *WindowManager) void {
     if (lt_index != @intFromEnum(config_mod.Layouts.scrolling)) {
         monitor.scroll_offset = 0;
     }
+    wm.syncGestures();
     core.arrange(monitor, wm);
-    wm.invalidateBarForMonitor(monitor);
+    wm.invalidateBarLeftForMonitor(monitor);
     if (monitor.lt[@as(usize, monitor.sel_lt)]) |layout| {
         log.debug("set_layout_index: {s}\n", .{layout.symbol});
     }
@@ -543,6 +502,7 @@ pub fn focusmon(direction: i32, wm: *WindowManager) void {
     }
     core.unfocusClient(selmon.sel, false, wm);
     wm.selected_monitor = target;
+    wm.syncGestures();
     core.focus(null, wm);
     if (wm.config.warp_cursor_to_monitor) {
         warpCursorToMonitor(target, wm);
@@ -569,8 +529,8 @@ pub fn sendmon(direction: i32, wm: *WindowManager) void {
     core.focusTopClient(source_monitor, wm);
     core.arrange(source_monitor, wm);
     core.arrange(target, wm);
-    wm.invalidateBarForMonitor(source_monitor);
-    wm.invalidateBarForMonitor(target);
+    wm.invalidateBarLeftForMonitor(source_monitor);
+    wm.invalidateBarLeftForMonitor(target);
 
     if (wm.config.warp_cursor_on_send) {
         warpCursorToMonitor(target, wm);
@@ -638,11 +598,16 @@ pub fn movemouse(wm: *WindowManager) void {
         return;
     }
 
+    const dragged_window = client.window;
     const start_x = client.x;
     const start_y = client.y;
     const pointer_start_x = root_x;
     const pointer_start_y = root_y;
     var last_time: c_ulong = 0;
+    var pending_motion = false;
+    var pending_root_x: i32 = pointer_start_x;
+    var pending_root_y: i32 = pointer_start_y;
+    var client_alive = true;
 
     var event: xlib.XEvent = undefined;
     var done = false;
@@ -654,37 +619,54 @@ pub fn movemouse(wm: *WindowManager) void {
             xlib.MotionNotify => {
                 while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < drag_frame_ms) {
+                    pending_motion = true;
+                    pending_root_x = motion.x_root;
+                    pending_root_y = motion.y_root;
                     continue;
                 }
+                pending_motion = false;
                 last_time = motion.time;
-                const delta_x = motion.x_root - pointer_start_x;
-                const delta_y = motion.y_root - pointer_start_y;
-                var new_x = start_x + delta_x;
-                var new_y = start_y + delta_y;
+                var new_x = start_x + (motion.x_root - pointer_start_x);
+                var new_y = start_y + (motion.y_root - pointer_start_y);
                 if (client.monitor) |client_monitor| {
                     new_x = snapX(client, new_x, client_monitor);
                     new_y = snapY(client, new_y, client_monitor);
                 }
                 tiling.resize(client, new_x, new_y, client.width, client.height, true);
+                _ = xlib.XFlush(wm.display.handle);
             },
             xlib.Expose => {
-                if (event.xexpose.count == 0) {
-                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
-                        bar.invalidate();
-                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
-                        _ = xlib.XFlush(wm.display.handle);
-                    }
+                if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                    bar.handleExpose(wm.display.handle, event.xexpose.x, event.xexpose.y, event.xexpose.width, event.xexpose.height, wm.config, wm.blocks.items);
+                    if (event.xexpose.count == 0) _ = xlib.XFlush(wm.display.handle);
                 }
             },
             xlib.ButtonRelease => {
+                if (pending_motion and client_alive) {
+                    var new_x = start_x + (pending_root_x - pointer_start_x);
+                    var new_y = start_y + (pending_root_y - pointer_start_y);
+                    if (client.monitor) |client_monitor| {
+                        new_x = snapX(client, new_x, client_monitor);
+                        new_y = snapY(client, new_y, client_monitor);
+                    }
+                    tiling.resize(client, new_x, new_y, client.width, client.height, true);
+                }
                 done = true;
+            },
+            xlib.DestroyNotify, xlib.UnmapNotify, xlib.MapRequest, xlib.ConfigureRequest, xlib.ClientMessage, xlib.PropertyNotify => {
+                handlers.handleEvent(&event, wm);
+                if (client_mod.windowToClient(wm.monitors, dragged_window) == null) {
+                    client_alive = false;
+                    done = true;
+                }
             },
             else => {},
         }
     }
 
     _ = xlib.XUngrabPointer(wm.display.handle, xlib.CurrentTime);
+    if (!client_alive) return;
 
     const new_mon = monitor_mod.rectToMonitor(wm, client.x, client.y, client.width, client.height);
     if (new_mon != null and new_mon != monitor) {
@@ -695,11 +677,12 @@ pub fn movemouse(wm: *WindowManager) void {
         client_mod.attachWith(client, wm.config.attach_method);
         client_mod.attachStack(client);
         wm.selected_monitor = new_mon;
+        wm.syncGestures();
         core.focus(client, wm);
         core.arrange(monitor, wm);
         core.arrange(new_mon.?, wm);
-        wm.invalidateBarForMonitor(monitor);
-        wm.invalidateBarForMonitor(new_mon.?);
+        wm.invalidateBarLeftForMonitor(monitor);
+        wm.invalidateBarLeftForMonitor(new_mon.?);
     } else {
         core.arrange(monitor, wm);
     }
@@ -756,9 +739,14 @@ pub fn resizemouse(wm: *WindowManager) void {
 
     _ = xlib.XWarpPointer(wm.display.handle, xlib.None, client.window, 0, 0, 0, 0, client.width + client.border_width - 1, client.height + client.border_width - 1);
 
+    const dragged_window = client.window;
     var event: xlib.XEvent = undefined;
     var done = false;
     var last_time: c_ulong = 0;
+    var pending_motion = false;
+    var pending_root_x: i32 = 0;
+    var pending_root_y: i32 = 0;
+    var client_alive = true;
 
     while (!done) {
         _ = xlib.XNextEvent(wm.display.handle, &event);
@@ -767,44 +755,60 @@ pub fn resizemouse(wm: *WindowManager) void {
             xlib.MotionNotify => {
                 while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < drag_frame_ms) {
+                    pending_motion = true;
+                    pending_root_x = motion.x_root;
+                    pending_root_y = motion.y_root;
                     continue;
                 }
+                pending_motion = false;
                 last_time = motion.time;
-                var new_width = @max(1, motion.x_root - client.x - 2 * client.border_width + 1);
-                var new_height = @max(1, motion.y_root - client.y - 2 * client.border_width + 1);
-                if (client.monitor) |client_monitor| {
-                    const client_right = client.x + new_width + 2 * client.border_width;
-                    const client_bottom = client.y + new_height + 2 * client.border_width;
-                    const mon_right = client_monitor.win_x + client_monitor.win_w;
-                    const mon_bottom = client_monitor.win_y + client_monitor.win_h;
-                    if (@abs(mon_right - client_right) < snap_distance) {
-                        new_width = @max(1, mon_right - client.x - 2 * client.border_width);
-                    }
-                    if (@abs(mon_bottom - client_bottom) < snap_distance) {
-                        new_height = @max(1, mon_bottom - client.y - 2 * client.border_width);
-                    }
-                }
-                tiling.resize(client, client.x, client.y, new_width, new_height, true);
+                applyResizeMotion(client, motion.x_root, motion.y_root);
+                _ = xlib.XFlush(wm.display.handle);
             },
             xlib.Expose => {
-                if (event.xexpose.count == 0) {
-                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
-                        bar.invalidate();
-                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
-                        _ = xlib.XFlush(wm.display.handle);
-                    }
+                if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                    bar.handleExpose(wm.display.handle, event.xexpose.x, event.xexpose.y, event.xexpose.width, event.xexpose.height, wm.config, wm.blocks.items);
+                    if (event.xexpose.count == 0) _ = xlib.XFlush(wm.display.handle);
                 }
             },
             xlib.ButtonRelease => {
+                if (pending_motion and client_alive) {
+                    applyResizeMotion(client, pending_root_x, pending_root_y);
+                }
                 done = true;
+            },
+            xlib.DestroyNotify, xlib.UnmapNotify, xlib.MapRequest, xlib.ConfigureRequest, xlib.ClientMessage, xlib.PropertyNotify => {
+                handlers.handleEvent(&event, wm);
+                if (client_mod.windowToClient(wm.monitors, dragged_window) == null) {
+                    client_alive = false;
+                    done = true;
+                }
             },
             else => {},
         }
     }
 
     _ = xlib.XUngrabPointer(wm.display.handle, xlib.CurrentTime);
-    core.arrange(monitor, wm);
+    if (client_alive) core.arrange(monitor, wm);
+}
+
+fn applyResizeMotion(client: *Client, root_x: i32, root_y: i32) void {
+    var new_width = @max(1, root_x - client.x - 2 * client.border_width + 1);
+    var new_height = @max(1, root_y - client.y - 2 * client.border_width + 1);
+    if (client.monitor) |client_monitor| {
+        const client_right = client.x + new_width + 2 * client.border_width;
+        const client_bottom = client.y + new_height + 2 * client.border_width;
+        const mon_right = client_monitor.win_x + client_monitor.win_w;
+        const mon_bottom = client_monitor.win_y + client_monitor.win_h;
+        if (@abs(mon_right - client_right) < snap_distance) {
+            new_width = @max(1, mon_right - client.x - 2 * client.border_width);
+        }
+        if (@abs(mon_bottom - client_bottom) < snap_distance) {
+            new_height = @max(1, mon_bottom - client.y - 2 * client.border_width);
+        }
+    }
+    tiling.resize(client, client.x, client.y, new_width, new_height, true);
 }
 
 /// Resize tiled windows by adjusting mfact with mouse drag (like Super+H/L but with mouse)
@@ -854,6 +858,8 @@ fn resizemouseTiled(wm: *WindowManager, monitor: *Monitor) void {
     var event: xlib.XEvent = undefined;
     var done = false;
     var last_time: c_ulong = 0;
+    var pending_motion = false;
+    var pending_root_x: i32 = start_x;
 
     while (!done) {
         _ = xlib.XNextEvent(wm.display.handle, &event);
@@ -862,38 +868,58 @@ fn resizemouseTiled(wm: *WindowManager, monitor: *Monitor) void {
             xlib.MotionNotify => {
                 while (xlib.XCheckTypedEvent(wm.display.handle, xlib.MotionNotify, &event) != 0) {}
                 const motion = &event.xmotion;
-                if (last_time != 0 and (motion.time -% last_time) < (1000 / 60)) {
+                if (last_time != 0 and (motion.time -% last_time) < drag_frame_ms) {
+                    pending_motion = true;
+                    pending_root_x = motion.x_root;
                     continue;
                 }
+                pending_motion = false;
                 last_time = motion.time;
-
-                const delta_x: f32 = @floatFromInt(motion.x_root - start_x);
-                const mfact_delta = delta_x / total_width;
-                const new_mfact = initial_mfact + mfact_delta;
-
-                if (new_mfact >= 0.05 and new_mfact <= 0.95) {
-                    monitor.mfact = new_mfact;
-                    monitor.pertag.mfacts[monitor.pertag.curtag] = new_mfact;
-                    core.arrange(monitor, wm);
-                }
+                applyTiledResizeMotion(wm, monitor, start_x, initial_mfact, total_width, motion.x_root);
             },
             xlib.Expose => {
-                if (event.xexpose.count == 0) {
-                    if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
-                        bar.invalidate();
-                        bar.draw(wm.display.handle, wm.config, wm.blocks.items);
-                        _ = xlib.XFlush(wm.display.handle);
-                    }
+                if (bar_mod.windowToBar(wm.bars, event.xexpose.window)) |bar| {
+                    bar.handleExpose(wm.display.handle, event.xexpose.x, event.xexpose.y, event.xexpose.width, event.xexpose.height, wm.config, wm.blocks.items);
+                    if (event.xexpose.count == 0) _ = xlib.XFlush(wm.display.handle);
                 }
             },
             xlib.ButtonRelease => {
+                if (pending_motion) {
+                    applyTiledResizeMotion(wm, monitor, start_x, initial_mfact, total_width, pending_root_x);
+                }
                 done = true;
+            },
+            xlib.DestroyNotify, xlib.UnmapNotify, xlib.MapRequest, xlib.ConfigureRequest, xlib.ClientMessage, xlib.PropertyNotify => {
+                handlers.handleEvent(&event, wm);
             },
             else => {},
         }
     }
 
     _ = xlib.XUngrabPointer(wm.display.handle, xlib.CurrentTime);
+    core.restack(monitor, wm);
+}
+
+fn applyTiledResizeMotion(
+    wm: *WindowManager,
+    monitor: *Monitor,
+    start_x: i32,
+    initial_mfact: f32,
+    total_width: f32,
+    current_x: i32,
+) void {
+    const delta_x: f32 = @floatFromInt(current_x - start_x);
+    const new_mfact = @max(0.05, @min(0.95, initial_mfact + delta_x / total_width));
+    if (new_mfact != monitor.mfact) {
+        monitor.mfact = new_mfact;
+        monitor.pertag.mfacts[monitor.pertag.curtag] = new_mfact;
+        if (monitor.lt[monitor.sel_lt]) |layout| {
+            if (layout.arrange_fn) |arrange_fn| {
+                arrange_fn(monitor);
+            }
+        }
+        _ = xlib.XFlush(wm.display.handle);
+    }
 }
 
 /// Config-loading callback for wm.reloadConfig().
