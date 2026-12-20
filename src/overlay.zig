@@ -172,11 +172,16 @@ pub const KeybindOverlay = struct {
         if (!self.visible) return;
         if (self.display) |display| {
             _ = xlib.XUngrabKeyboard(display, xlib.CurrentTime);
-            if (self.window != 0) {
-                _ = xlib.XUnmapWindow(display, self.window);
-            }
+            self.destroyWindow(display);
+            _ = xlib.XFlush(display);
         }
         self.visible = false;
+    }
+
+    pub fn handleExpose(self: *KeybindOverlay, display: *xlib.Display) void {
+        if (!self.visible or self.window == 0 or self.pixmap == 0 or self.gc == null) return;
+        _ = xlib.c.XCopyArea(display, self.pixmap, self.window, self.gc, 0, 0, @intCast(self.width), @intCast(self.height), 0, 0);
+        _ = xlib.c.XFlush(display);
     }
 
     pub fn handleKey(self: *KeybindOverlay, keysym: u64) bool {

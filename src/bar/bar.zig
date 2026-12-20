@@ -71,7 +71,14 @@ pub const Bar = struct {
 
     allocator: std.mem.Allocator,
     block_rects: std.ArrayList(BlockRect),
-    needs_redraw: bool,
+    dirty_left: bool,
+    dirty_right: bool,
+    dirty_scroll: bool,
+    has_drawn: bool,
+    last_left_end_x: i32,
+    last_right_start_x: i32,
+    scroll_ind_x: i32,
+    scroll_ind_w: i32,
     next: ?*Bar,
     systray: ?*Systray,
     systray_underline: bool,
@@ -121,7 +128,7 @@ pub const Bar = struct {
             @intCast(bar_height),
             0,
             0,
-            0x1a1b26,
+            config.scheme_normal.background,
         );
 
         var attributes: xlib.c.XSetWindowAttributes = undefined;
@@ -171,7 +178,14 @@ pub const Bar = struct {
             .hide_vacant_tags = config.hide_vacant_tags,
             .allocator = allocator,
             .block_rects = .empty,
-            .needs_redraw = true,
+            .dirty_left = true,
+            .dirty_right = true,
+            .dirty_scroll = false,
+            .has_drawn = false,
+            .last_left_end_x = 0,
+            .last_right_start_x = monitor.mon_w,
+            .scroll_ind_x = 0,
+            .scroll_ind_w = 0,
             .next = null,
             .systray = systray,
             .systray_underline = false,
@@ -217,21 +231,183 @@ pub const Bar = struct {
     }
 
     pub fn invalidate(self: *Bar) void {
-        self.needs_redraw = true;
+        self.dirty_left = true;
+        self.dirty_right = true;
+        self.dirty_scroll = false;
     }
 
-    /// Redraws the bar if marked dirty and visible. Tags are taken from `config.tags`.
+    pub fn invalidateLeft(self: *Bar) void {
+        self.dirty_left = true;
+        self.dirty_scroll = false;
+    }
+
+    pub fn invalidateRight(self: *Bar) void {
+        self.dirty_right = true;
+    }
+
+    pub fn invalidateScrollIndicator(self: *Bar) void {
+        if (!self.dirty_left) {
+            self.dirty_scroll = true;
+        }
+    }
+
+    pub fn needsRedraw(self: *const Bar) bool {
+        return !self.has_drawn or self.dirty_left or self.dirty_right or self.dirty_scroll;
+    }
+
+    /// Serves an Expose event directly from the offscreen pixmap if nothing is
+    /// dirty, avoiding Xft glyph re-rasterization.
+    pub fn handleExpose(
+        self: *Bar,
+        display: *xlib.Display,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        config: config_mod.Config,
+        blocks: []Block,
+    ) void {
+        if (!self.monitor.show_bar) return;
+        if (self.needsRedraw()) {
+            self.draw(display, config, blocks);
+            return;
+        }
+        const cx = @max(0, @min(x, self.width));
+        const cy = @max(0, @min(y, self.height));
+        const cw = @max(0, @min(w, self.width - cx));
+        const ch = @max(0, @min(h, self.height - cy));
+        if (cw > 0 and ch > 0) {
+            _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, cx, cy, @intCast(cw), @intCast(ch), cx, cy);
+        }
+    }
+
+    /// Redraws only the dirty region(s) of the bar if visible.
     pub fn draw(self: *Bar, display: *xlib.Display, config: config_mod.Config, blocks: []Block) void {
-        if (!self.needs_redraw or !self.monitor.show_bar) return;
+        if (!self.needsRedraw() or !self.monitor.show_bar) return;
 
-        self.fillRect(display, 0, 0, self.width, self.height, self.scheme_normal.background);
-
-        var x_position: i32 = 0;
         const padding: i32 = 8;
+        const text_y = @divTrunc(self.height + self.font_height, 2) - 4;
+
+        // Fast path: only the scroll minimap moved on the left side.
+        if (self.has_drawn and !self.dirty_left and self.dirty_scroll and self.scroll_ind_w > 0) {
+            self.fillRect(display, self.scroll_ind_x, 0, self.scroll_ind_w, self.height, self.scheme_normal.background);
+            const drawn_w = self.drawScrollIndicator(display, self.scroll_ind_x, config.scroll_indicator_width);
+            const copy_w = @max(self.scroll_ind_w, drawn_w);
+            self.scroll_ind_w = drawn_w;
+            if (copy_w > 0) {
+                _ = xlib.XCopyArea(
+                    display,
+                    self.pixmap,
+                    self.window,
+                    self.graphics_context,
+                    self.scroll_ind_x,
+                    0,
+                    @intCast(copy_w),
+                    @intCast(self.height),
+                    self.scroll_ind_x,
+                    0,
+                );
+            }
+            self.dirty_scroll = false;
+            if (!self.dirty_right) return;
+        }
+
+        const want_full = !self.has_drawn or (self.dirty_left and self.dirty_right);
+        if (!want_full and self.dirty_right and !self.dirty_left and !self.dirty_scroll) {
+            const new_right_x = self.measureRightStartX(display, blocks, padding);
+            if (new_right_x >= self.last_left_end_x) {
+                const clear_x = @max(self.last_left_end_x, @min(self.last_right_start_x, new_right_x));
+                const clear_w = self.width - clear_x;
+                if (clear_w > 0) {
+                    self.fillRect(display, clear_x, 0, clear_w, self.height, self.scheme_normal.background);
+                    self.last_right_start_x = self.drawRightSection(display, blocks, padding, text_y);
+                    _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, clear_x, 0, @intCast(clear_w), @intCast(self.height), clear_x, 0);
+                }
+                self.dirty_right = false;
+                return;
+            }
+        }
+
+        if (!want_full and self.dirty_left and !self.dirty_right) {
+            const new_left_end_x = self.measureLeftEndX(display, config, padding);
+            if (new_left_end_x <= self.last_right_start_x) {
+                const clear_w = @min(self.last_right_start_x, @max(self.last_left_end_x, new_left_end_x));
+                if (clear_w > 0) {
+                    self.fillRect(display, 0, 0, clear_w, self.height, self.scheme_normal.background);
+                    self.last_left_end_x = self.drawLeftSection(display, config, padding, text_y);
+                    _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, 0, 0, @intCast(clear_w), @intCast(self.height), 0, 0);
+                }
+                self.dirty_left = false;
+                self.dirty_scroll = false;
+                return;
+            }
+        }
+
+        // Full bar redraw (first paint, both sides dirty, or sections overlapped).
+        self.fillRect(display, 0, 0, self.width, self.height, self.scheme_normal.background);
+        self.last_left_end_x = self.drawLeftSection(display, config, padding, text_y);
+        self.last_right_start_x = self.drawRightSection(display, blocks, padding, text_y);
+
+        _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, 0, 0, @intCast(self.width), @intCast(self.height), 0, 0);
+        self.dirty_left = false;
+        self.dirty_right = false;
+        self.dirty_scroll = false;
+        self.has_drawn = true;
+    }
+
+    fn measureLeftEndX(self: *Bar, display: *xlib.Display, config: config_mod.Config, padding: i32) i32 {
+        var x_position: i32 = 0;
         const monitor = self.monitor;
         const current_tags = monitor.tagset[monitor.sel_tags];
         const occupied_tags = computeOccupiedTags(monitor);
-        const text_y = @divTrunc(self.height + self.font_height, 2) - 4;
+
+        const tag_limit = @min(config.tag_count, @as(u32, @intCast(self.tag_widths.len)));
+        for (0..tag_limit) |index| {
+            const tag_mask: u32 = @as(u32, 1) << @intCast(index);
+            const is_selected = (current_tags & tag_mask) != 0;
+            const is_occupied = (occupied_tags & tag_mask) != 0;
+            if (self.hide_vacant_tags and !is_occupied and !is_selected) continue;
+            x_position += self.tag_widths[index] + padding * 2;
+        }
+        x_position += padding;
+
+        const layout_width = if (monitor.sel_lt < self.layout_widths.len)
+            self.layout_widths[monitor.sel_lt]
+        else
+            self.textWidth(display, getLayoutSymbol(monitor.sel_lt, config));
+        x_position += layout_width + padding;
+
+        if (config.scroll_indicator and monitor.sel_lt == @intFromEnum(config_mod.Layouts.scrolling)) {
+            const ind_w: i32 = if (config.scroll_indicator_width > 0) config.scroll_indicator_width else self.height * 4;
+            x_position += ind_w + padding;
+        }
+        return x_position;
+    }
+
+    fn measureRightStartX(self: *Bar, display: *xlib.Display, blocks: []Block, padding: i32) i32 {
+        const systray_width: i32 = if (self.systray) |tray| tray.width() else 0;
+        var block_x: i32 = self.width - padding - systray_width;
+        if (systray_width > 0) block_x -= padding;
+
+        var block_index: usize = blocks.len;
+        while (block_index > 0) {
+            block_index -= 1;
+            const block = &blocks[block_index];
+            const content_width = if (block.cached_width >= 0) block.cached_width else blk: {
+                const w = self.textWidth(display, block.getContent());
+                block.cached_width = w;
+                break :blk w;
+            };
+            block_x -= content_width + padding;
+        }
+        return @max(0, block_x);
+    }
+
+    fn drawLeftSection(self: *Bar, display: *xlib.Display, config: config_mod.Config, padding: i32, text_y: i32) i32 {
+        var x_position: i32 = 0;
+        const monitor = self.monitor;
+        const current_tags = monitor.tagset[monitor.sel_tags];
+        const occupied_tags = computeOccupiedTags(monitor);
 
         const tag_limit = @min(config.tag_count, @as(u32, @intCast(self.tag_widths.len)));
         for (config.tags[0..tag_limit], 0..) |tag, index| {
@@ -270,9 +446,18 @@ pub const Bar = struct {
         x_position += layout_width + padding;
 
         if (config.scroll_indicator and monitor.sel_lt == @intFromEnum(config_mod.Layouts.scrolling)) {
-            x_position += self.drawScrollIndicator(display, x_position, config.scroll_indicator_width) + padding;
+            self.scroll_ind_x = x_position;
+            const ind_w = self.drawScrollIndicator(display, x_position, config.scroll_indicator_width);
+            self.scroll_ind_w = ind_w;
+            x_position += ind_w + padding;
+        } else {
+            self.scroll_ind_x = 0;
+            self.scroll_ind_w = 0;
         }
+        return x_position;
+    }
 
+    fn drawRightSection(self: *Bar, display: *xlib.Display, blocks: []Block, padding: i32, text_y: i32) i32 {
         if (self.block_rects.items.len != blocks.len) {
             self.block_rects.resize(self.allocator, blocks.len) catch {};
         }
@@ -313,9 +498,7 @@ pub const Bar = struct {
                 self.fillRect(display, systray_x, self.height - 2, systray_width, 2, self.systray_color);
             }
         }
-
-        _ = xlib.XCopyArea(display, self.pixmap, self.window, self.graphics_context, 0, 0, @intCast(self.width), @intCast(self.height), 0, 0);
-        self.needs_redraw = false;
+        return @max(0, block_x);
     }
 
     /// Returns the index of the tag the user clicked on, or null if the
@@ -365,7 +548,7 @@ pub const Bar = struct {
     ) i32 {
         const monitor = self.monitor;
         const geo = scrolling.geometry(monitor);
-        const content = scrolling.contentWidth(monitor);
+        const content = scrolling.contentWidthWithGeo(monitor, geo);
         if (geo.count == 0 or content <= 0) return 0;
 
         const total: i32 = if (configured_width > 0) configured_width else self.height * 4;
@@ -445,11 +628,20 @@ pub const Bar = struct {
 
 // Bar list helpers >.<
 
-/// Marks all bars in the list as needing a redraw.
+/// Marks all bars in the list as needing a full redraw.
 pub fn invalidateBars(bars: ?*Bar) void {
     var current = bars;
     while (current) |bar| {
         bar.invalidate();
+        current = bar.next;
+    }
+}
+
+/// Marks the right section (blocks/systray) of all bars as needing a redraw.
+pub fn invalidateBarBlocks(bars: ?*Bar) void {
+    var current = bars;
+    while (current) |bar| {
+        bar.invalidateRight();
         current = bar.next;
     }
 }
