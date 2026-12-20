@@ -1,9 +1,11 @@
 const std = @import("std");
+const c_posix = @import("c_posix");
 
 pub const Ram = struct {
     format: []const u8,
     interval_secs: u64,
     color: c_ulong,
+    fd: std.posix.fd_t = -1,
 
     pub fn init(format: []const u8, interval_secs: u64, color: c_ulong) Ram {
         return .{
@@ -13,29 +15,59 @@ pub const Ram = struct {
         };
     }
 
-    pub fn content(self: *Ram, io: std.Io, buffer: []u8) []const u8 {
-        const file = std.Io.Dir.openFileAbsolute(io, "/proc/meminfo", .{}) catch return buffer[0..0];
-        defer file.close(io);
+    pub fn deinit(self: *Ram) void {
+        if (self.fd >= 0) {
+            _ = std.c.close(self.fd);
+            self.fd = -1;
+        }
+    }
 
-        var read_buffer: [512]u8 = undefined;
-        const bytes_read = file.readStreaming(io, &.{&read_buffer}) catch return buffer[0..0];
-        const file_content = read_buffer[0..bytes_read];
+    fn readMeminfo(self: *Ram, buf: []u8) ?[]const u8 {
+        if (self.fd < 0) {
+            const fd = c_posix.open("/proc/meminfo", c_posix.O_RDONLY | c_posix.O_CLOEXEC);
+            if (fd < 0) return null;
+            self.fd = fd;
+        }
+
+        const n = c_posix.pread(self.fd, buf.ptr, buf.len, 0);
+        if (n > 0) return buf[0..@intCast(n)];
+
+        // Retry once after reopening in case /proc fd went stale.
+        _ = std.c.close(self.fd);
+        self.fd = -1;
+        const fd = c_posix.open("/proc/meminfo", c_posix.O_RDONLY | c_posix.O_CLOEXEC);
+        if (fd < 0) return null;
+        self.fd = fd;
+        const n2 = c_posix.pread(self.fd, buf.ptr, buf.len, 0);
+        if (n2 > 0) return buf[0..@intCast(n2)];
+        return null;
+    }
+
+    pub fn content(self: *Ram, io: std.Io, buffer: []u8) []const u8 {
+        _ = io;
+        var read_buffer: [256]u8 = undefined;
+        const file_content = self.readMeminfo(&read_buffer) orelse return buffer[0..0];
 
         var total: u64 = 0;
         var available: u64 = 0;
+        var found: u8 = 0;
 
         var lines = std.mem.splitScalar(u8, file_content, '\n');
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "MemTotal:")) {
                 total = parseMemValue(line);
+                found |= 1;
+                if (found == 3) break;
             } else if (std.mem.startsWith(u8, line, "MemAvailable:")) {
                 available = parseMemValue(line);
+                found |= 2;
+                if (found == 3) break;
             }
         }
 
         if (total == 0) return buffer[0..0];
 
-        const used = total - available;
+        const used = total -| available;
         const used_gb = @as(f32, @floatFromInt(used)) / 1024.0 / 1024.0;
         const total_gb = @as(f32, @floatFromInt(total)) / 1024.0 / 1024.0;
         const percent = (@as(f32, @floatFromInt(used)) / @as(f32, @floatFromInt(total))) * 100.0;

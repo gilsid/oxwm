@@ -156,6 +156,7 @@ fn addCImports(
     module.addImport("c_x11", translateC(b, "src/c/x11.h", target, optimize, null, &.{ "X11", "Xinerama", "Xft", "fontconfig" }));
     module.addImport("c_lua", translateC(b, "src/c/lua.h", target, optimize, lua_headers, &.{}));
     module.addImport("c_time", translateC(b, "src/c/time.h", target, optimize, null, &.{}));
+    module.addImport("c_posix", translateC(b, "src/c/posix.h", target, optimize, null, &.{}));
     module.addImport("c_libinput", if (gestures)
         translateC(b, "src/c/libinput.h", target, optimize, null, &.{ "libinput", "libudev" })
     else

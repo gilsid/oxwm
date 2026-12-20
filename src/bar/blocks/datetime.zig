@@ -1,12 +1,14 @@
 const std = @import("std");
 const format_util = @import("format.zig");
 const c = @import("c_time");
+const c_posix = @import("c_posix");
 
 pub const DateTime = struct {
     format: []const u8,
     datetime_format: []const u8,
     interval_secs: u64,
     color: c_ulong,
+    has_seconds: bool,
 
     pub fn init(format: []const u8, datetime_format: []const u8, interval_secs: u64, color: c_ulong) DateTime {
         return .{
@@ -14,14 +16,50 @@ pub const DateTime = struct {
             .datetime_format = datetime_format,
             .interval_secs = interval_secs,
             .color = color,
+            .has_seconds = formatHasSeconds(datetime_format),
         };
+    }
+
+    /// Returns true if `fmt` renders seconds (`%S` or `%-S`).
+    pub fn formatHasSeconds(fmt: []const u8) bool {
+        var i: usize = 0;
+        while (i + 1 < fmt.len) : (i += 1) {
+            if (fmt[i] != '%') continue;
+            const next = fmt[i + 1];
+            if (next == '%') {
+                i += 1;
+                continue;
+            }
+            if (next == 'S') return true;
+            if (next == '-' and i + 2 < fmt.len and fmt[i + 2] == 'S') return true;
+        }
+        return false;
+    }
+
+    /// Milliseconds until the next wall-clock minute boundary (with a small
+    /// margin so `localtime_r` is guaranteed to observe the new minute).
+    pub fn msUntilNextMinute() i64 {
+        var ts: c_posix.struct_timespec = undefined;
+        if (c_posix.clock_gettime(c_posix.CLOCK_REALTIME, &ts) == 0) {
+            const sec_in_min: i64 = @mod(@as(i64, @intCast(ts.tv_sec)), 60);
+            const ms_in_sec: i64 = @divTrunc(@as(i64, @intCast(ts.tv_nsec)), 1_000_000);
+            const remaining = 60_000 - (sec_in_min * 1000 + ms_in_sec);
+            return @max(remaining + 10, 50);
+        }
+        return 60_000;
+    }
+
+    pub fn nextIntervalMs(self: *const DateTime) i64 {
+        if (!self.has_seconds and self.interval_secs > 0 and self.interval_secs < 60) {
+            return msUntilNextMinute();
+        }
+        return @intCast(@min(self.interval_secs, @as(u64, @intCast(std.math.maxInt(i64) / 1000))) * 1000);
     }
 
     pub fn content(self: *DateTime, buffer: []u8) []const u8 {
         var now: c.time_t = c.time(null);
-        const tm_ptr = c.localtime(&now);
-        if (tm_ptr == null) return buffer[0..0];
-        const tm = tm_ptr.*;
+        var tm: c.struct_tm = undefined;
+        if (c.localtime_r(&now, &tm) == null) return buffer[0..0];
 
         const hours: u32 = @intCast(tm.tm_hour);
         const minutes: u32 = @intCast(tm.tm_min);
@@ -103,3 +141,11 @@ pub const DateTime = struct {
         return self.color;
     }
 };
+
+test "DateTime.formatHasSeconds detects %S and %-S while ignoring %%S" {
+    const testing = std.testing;
+    try testing.expect(!DateTime.formatHasSeconds("%a, %b %d - %H:%M"));
+    try testing.expect(!DateTime.formatHasSeconds("%H:%M %%S"));
+    try testing.expect(DateTime.formatHasSeconds("%H:%M:%S"));
+    try testing.expect(DateTime.formatHasSeconds("%-S"));
+}
