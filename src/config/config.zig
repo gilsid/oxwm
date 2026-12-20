@@ -253,6 +253,8 @@ pub const Config = struct {
     blocks: std.ArrayListUnmanaged(Block) = .empty,
     buttons: std.ArrayListUnmanaged(MouseButton) = .empty,
     autostart: std.ArrayListUnmanaged([]const u8) = .empty,
+    has_title_rules: bool = false,
+    has_fullscreen_rules: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Config {
         return Config{
@@ -303,6 +305,8 @@ pub const Config = struct {
 
     pub fn addRule(self: *Config, rule: Rule) !void {
         try self.rules.append(self.allocator, rule);
+        if (rule.title != null) self.has_title_rules = true;
+        if (rule.is_fullscreen) self.has_fullscreen_rules = true;
     }
 
     pub fn addBlock(self: *Config, block: Block) !void {

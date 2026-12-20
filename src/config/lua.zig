@@ -1492,15 +1492,29 @@ fn extractSpawnCommand(state: *c.lua_State, idx: c_int) ?[]const u8 {
         }
     }
 
-    var elems: std.ArrayList([]const u8) = .empty;
+    var stack_elems: [32][]const u8 = undefined;
     const arena = cfg.string_arena.allocator();
+    if (len <= stack_elems.len) {
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            _ = c.lua_rawgeti(state, idx, @intCast(i + 1));
+            const elem = getLuaString(state, -1);
+            c.lua_settop(state, -2);
+            if (elem == null) return null;
+            stack_elems[i] = elem.?;
+        }
+        return shellQuoteJoin(arena, stack_elems[0..len]) catch return null;
+    }
+
+    var elems: std.ArrayList([]const u8) = .empty;
+    defer elems.deinit(cfg.allocator);
     var i: usize = 1;
     while (i <= len) : (i += 1) {
         _ = c.lua_rawgeti(state, idx, @intCast(i));
         const elem = getLuaString(state, -1);
         c.lua_settop(state, -2);
         if (elem == null) return null;
-        elems.append(arena, elem.?) catch return null;
+        elems.append(cfg.allocator, elem.?) catch return null;
     }
     return shellQuoteJoin(arena, elems.items) catch return null;
 }
